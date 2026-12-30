@@ -257,14 +257,6 @@
     { re: /sintel/i, poster: "/static/posters/sintel.jpg", paletteKey: "sintel" },
   ];
 
-  const QR_CHANNEL_OPTIONS = [
-    { value: "alipaymini", label: "支付宝小程序通道（推荐 · 不挤占 NAS 登录）" },
-    { value: "wechatmini", label: "微信小程序通道（不挤占网页与电视端）" },
-    { value: "tv", label: "电视端通道" },
-    { value: "qandroid", label: "移动端通道" },
-    { value: "web", label: "网页端通道" },
-  ];
-
   const copyFeedbackTimers = new WeakMap();
 
   const state = {
@@ -320,9 +312,8 @@
     sheetTab: "watchlist",
     sheetFilter: "",
     pendingSheetRefresh: false,
-    setupMode: "115",
-    settingsMode: "115",
-    qrApp: "alipaymini",
+    setupMode: "guangya",
+    settingsMode: "guangya",
     qr: null,
     qrScope: "",
     qrTimer: null,
@@ -1363,22 +1354,22 @@
   }
 
   function buildFeaturedDeck() {
-    const is115Mode = state.data?.mode === "115";
+    const isGuangyaMode = state.data?.mode === "guangya";
     const { byCleanTitle } = taskMaps();
     return FEATURED_FILMS.map((f) => {
-      const matchedTask = is115Mode ? byCleanTitle.get(cleanMovieTitle(f.title).toLowerCase()) : null;
+      const matchedTask = isGuangyaMode ? byCleanTitle.get(cleanMovieTitle(f.title).toLowerCase()) : null;
       let statusTone = "";
       let metaText = `${f.year} · ${f.spec}`;
-      if (is115Mode && matchedTask?.status === "completed") {
+      if (isGuangyaMode && matchedTask?.status === "completed") {
         statusTone = "ok";
-        metaText = `${f.year} · 已入库 115`;
+        metaText = `${f.year} · 已入库光鸭`;
       } else if (
-        is115Mode &&
+        isGuangyaMode &&
         matchedTask &&
         ["queued", "submitted", "downloading", "downloaded"].includes(matchedTask.status)
       ) {
         statusTone = "blue";
-        metaText = `${f.year} · 正在存 115`;
+        metaText = `${f.year} · 正在存光鸭`;
       }
       return {
         key: f.key,
@@ -1396,7 +1387,7 @@
   function buildMineDeck() {
     const d = state.data;
     if (!d) return [];
-    const is115Mode = d.mode === "115";
+    const isGuangyaMode = d.mode === "guangya";
     const items = [];
     const seenTitles = new Set();
     const wlByCleanTitle = new Map();
@@ -1406,7 +1397,7 @@
       if (ck && !wlByCleanTitle.has(ck)) wlByCleanTitle.set(ck, w);
     }
 
-    if (is115Mode) {
+    if (isGuangyaMode) {
       const bestTaskByClean = new Map();
       const orderedKeys = [];
       for (const t of d.tasks || []) {
@@ -1432,14 +1423,14 @@
           matchedWl?.poster || localMatch?.poster || makeFallbackPoster(clean, t.year || matchedWl?.year);
 
         let statusTone = "ok";
-        let statusMeta = "已入库 115";
+        let statusMeta = "已入库光鸭";
         if (t.status === "downloading") {
           const pct = Math.round(t.progress || 0);
           statusTone = "blue";
           statusMeta = `正在入库 ${pct}%`;
         } else if (["queued", "submitting", "submitted", "downloaded"].includes(t.status)) {
           statusTone = "blue";
-          statusMeta = "正在入库 115";
+          statusMeta = "正在入库光鸭";
         } else if (t.status === "failed") {
           statusTone = "";
           statusMeta = "入库失败";
@@ -1472,16 +1463,16 @@
       const ck = clean.toLowerCase();
       if (seenTitles.has(ck)) continue;
 
-      const linkedTask = is115Mode && w.task_id ? byId.get(w.task_id) : null;
+      const linkedTask = isGuangyaMode && w.task_id ? byId.get(w.task_id) : null;
       const localMatch = matchLocalPoster(w.title);
       const poster = w.poster || localMatch?.poster || makeFallbackPoster(clean, w.year);
 
       let statusTone = "";
       let statusMeta = "既往想看";
 
-      if (is115Mode && linkedTask?.status === "completed") {
+      if (isGuangyaMode && linkedTask?.status === "completed") {
         statusTone = "ok";
-        statusMeta = "已入库 115";
+        statusMeta = "已入库光鸭";
       } else if (w.status === "ready_magnet" && w.best_magnet) {
         const rTag = formatRes(w.best_resolution);
         statusTone = "ok";
@@ -1546,21 +1537,21 @@
     } else {
       modePill.hidden = false;
       modeDot.className = "status-dot";
-      if (d.mode === "115") {
-        if (d.has_115) {
+      if (d.mode === "guangya") {
+        if (d.has_guangya) {
           modeDot.classList.add("ok");
-          const acct = d.drive?.config?.account || d.drive?.name || "115";
-          modeLabel.textContent = "115 自动入库";
+          const acct = d.drive?.config?.account || d.drive?.name || "guangya";
+          modeLabel.textContent = "光鸭自动入库";
           modePill.title = `${acct} · 保存到 ${d.drive?.config?.root || "/Cue影音"}`;
         } else {
           modeDot.classList.add("warn");
-          modeLabel.textContent = "连接 115";
-          modePill.title = "点击扫码连接 115 网盘或切换纯复制磁力";
+          modeLabel.textContent = "连接光鸭云盘";
+          modePill.title = "点击扫码连接 光鸭云盘或切换纯复制磁力";
         }
       } else {
         modeDot.classList.add("blue");
         modeLabel.textContent = "纯复制磁力";
-        modePill.title = "当前为纯复制磁力模式 · 点击可连接 115 网盘";
+        modePill.title = "当前为纯复制磁力模式 · 点击可连接 光鸭云盘";
       }
     }
 
@@ -1569,7 +1560,7 @@
     );
     const issueTasks = (d.tasks || []).filter((t) => t.status === "failed" || t.status === "needs_review");
     const tasksDot = $(".status-dot", tasksPill);
-    if (d.mode === "115" && !d.demo_mode && (runningTasks.length > 0 || issueTasks.length > 0)) {
+    if (d.mode === "guangya" && !d.demo_mode && (runningTasks.length > 0 || issueTasks.length > 0)) {
       tasksPill.hidden = false;
       if (runningTasks.length > 0) {
         if (tasksDot) tasksDot.className = "status-dot blue";
@@ -1583,7 +1574,7 @@
     }
 
     if (d.demo_mode) {
-      syncDoubanTopBtn.textContent = "绑定豆瓣 / 115";
+      syncDoubanTopBtn.textContent = "绑定豆瓣 / 光鸭";
       syncDoubanTopBtn.title = "一行命令部署到你的电脑或飞牛 NAS 即可绑定私人账号";
     } else if (d.douban) {
       const disp = doubanDisplayName(d.douban);
@@ -1603,9 +1594,9 @@
     }
 
     if (openSheetLabel && openSheetBtn) {
-      if (d.mode === "115") {
+      if (d.mode === "guangya") {
         openSheetLabel.textContent = "列表 / 任务";
-        openSheetBtn.title = "查看豆瓣想看列表与 115 入库任务";
+        openSheetBtn.title = "查看豆瓣想看列表与 光鸭入库任务";
       } else {
         openSheetLabel.textContent = "列表";
         openSheetBtn.title = "查看想看片单列表";
@@ -1625,17 +1616,17 @@
     if (activeDeckKey() === "mine") {
       const wl = d.watchlist || [];
       const wlCount = wl.length;
-      if (d.mode === "115") {
+      if (d.mode === "guangya") {
         const completedCount = (d.tasks || []).filter((t) => t.status === "completed").length;
         if (d.douban) {
-          return `${doubanDisplayName(d.douban)} 的豆瓣想看 ${wlCount} 部 · 已入 115 网盘 ${completedCount} 部`;
+          return `${doubanDisplayName(d.douban)} 的豆瓣想看 ${wlCount} 部 · 已入 光鸭云盘 ${completedCount} 部`;
         }
         if (completedCount > 0) {
-          return `我的片库 · 已入 115 网盘 ${completedCount} 部`;
+          return `我的片库 · 已入 光鸭云盘 ${completedCount} 部`;
         }
         return "绑定豆瓣或存入影片后，你的私人海报墙会自动呈现在这里";
       }
-      // 纯复制磁力模式：绝不显示任何 "115 网盘 0 部" 字样
+      // 纯复制磁力模式：绝不显示任何 "光鸭云盘 0 部" 字样
       if (d.douban) {
         const readyCount = wl.filter((w) => w.status === "ready_magnet" && w.best_magnet).length;
         const waitingCount = wl.filter((w) => w.status === "waiting").length;
@@ -1649,10 +1640,10 @@
       }
       return "绑定豆瓣账号后，你在豆瓣点「想看」的电影会自动呈现在这里";
     }
-    if (d.mode === "115") {
-      return d.has_115
-        ? "在豆瓣点一下「想看」，自动收 4K / 1080P 高清片存入 115 网盘"
-        : "点海报即刻搜 4K 高清片；连接 115 后可全自动离线入库";
+    if (d.mode === "guangya") {
+      return d.has_guangya
+        ? "在豆瓣点一下「想看」，自动收 4K / 1080P 高清片存入 光鸭云盘"
+        : "点海报即刻搜 4K 高清片；连接光鸭云盘 后可全自动离线入库";
     }
     return "点任意海报即刻搜 4K / 1080P 高清片源，一键复制磁力链";
   }
@@ -2090,7 +2081,7 @@
       return `
         <div class="mine-empty-stage">
           <h2 class="mine-empty-title">在你的设备上开启私人片单与自动入库</h2>
-          <p class="mine-empty-desc">当前为公开在线体验站（可直接搜片并复制 4K 磁力）。一行命令部署到你的电脑或飞牛 NAS 后，即可扫码绑定 115 与豆瓣「想看」24 小时自动入库，登录态 100% 保存在你本地。</p>
+          <p class="mine-empty-desc">当前为公开在线体验站（可直接搜片并复制 4K 磁力）。一行命令部署到你的电脑或飞牛 NAS 后，即可扫码绑定光鸭云盘 与豆瓣「想看」24 小时自动入库，登录态 100% 保存在你本地。</p>
           <div class="mine-empty-actions">
             <button type="button" class="primary btn-sm" data-action="open-settings-douban">两分钟部署到本机</button>
             <button type="button" class="ghost btn-sm" data-action="switch-deck" data-deck="featured">返回 4K 精选</button>
@@ -2392,7 +2383,7 @@
     if (
       activeFilter &&
       state.drawerMode === "sheet" &&
-      (state.data?.mode !== "115" || state.sheetTab !== "tasks") &&
+      (state.data?.mode !== "guangya" || state.sheetTab !== "tasks") &&
       state.data?.douban &&
       !state.data?.demo_mode
     ) {
@@ -2569,7 +2560,7 @@
     }
 
     const mode = state.data?.mode || "magnet";
-    const has115 = Boolean(state.data?.has_115);
+    const hasGuangya = Boolean(state.data?.has_guangya);
     const { deduped, filtered } = getProcessedSearchItems();
     const { byId: tasksById, byHash: tasksByHash } = taskMaps();
 
@@ -2608,19 +2599,19 @@
         const copyBtnLabel = isWaitingCopy ? (knownMag ? "点此复制" : "获取中…") : "复制磁力";
         const copyBtnDisabled = isWaitingCopy && !knownMag ? " disabled" : "";
 
-        if (mode === "115") {
+        if (mode === "guangya") {
           if (matchedTask && matchedTask.status === "completed") {
-            primaryBtn = `<span class="badge ok">已入库 115</span>`;
+            primaryBtn = `<span class="badge ok">已入库光鸭</span>`;
           } else if (
             matchedTask &&
             ["queued", "submitting", "submitted", "downloading", "downloaded"].includes(matchedTask.status)
           ) {
             const pct = matchedTask.status === "downloading" ? ` ${Math.round(matchedTask.progress || 0)}%` : "";
-            primaryBtn = `<span class="badge blue num">正在存 115${pct}</span>`;
-          } else if (has115) {
-            primaryBtn = `<button type="button" class="primary btn-sm" data-action="save-115" data-rid="${esc(it.id)}">存 115</button>`;
+            primaryBtn = `<span class="badge blue num">正在存光鸭${pct}</span>`;
+          } else if (hasGuangya) {
+            primaryBtn = `<button type="button" class="primary btn-sm" data-action="save-guangya" data-rid="${esc(it.id)}">存光鸭</button>`;
           } else {
-            primaryBtn = `<button type="button" class="primary btn-sm" data-action="open-115-bind">连接 115</button>`;
+            primaryBtn = `<button type="button" class="primary btn-sm" data-action="open-guangya-bind">连接光鸭云盘</button>`;
           }
           secondaryBtn = `<button type="button" class="text-link muted${copyBtnCls}" data-action="copy-magnet" data-rid="${esc(it.id)}" data-orig-label="复制磁力"${magAttr}${copyBtnDisabled}>${copyBtnLabel}</button>`;
         } else {
@@ -2685,7 +2676,7 @@
     if (!d) return "";
     const wl = d.watchlist || [];
     const sub = d.douban;
-    const is115Mode = d.mode === "115";
+    const isGuangyaMode = d.mode === "guangya";
     const kw = state.sheetFilter.trim().toLowerCase();
     const filteredWl = kw
       ? wl.filter(
@@ -2704,18 +2695,18 @@
       .map((w) => {
         const clean = cleanMovieTitle(w.title);
         const linked =
-          is115Mode && ((w.task_id && byId.get(w.task_id)) || byCleanTitle.get(clean.toLowerCase()));
+          isGuangyaMode && ((w.task_id && byId.get(w.task_id)) || byCleanTitle.get(clean.toLowerCase()));
 
         let badge = `<span class="badge">既往想看</span>`;
         let watchBtn = "";
         let extraBtn = `<button type="button" class="primary btn-sm" data-action="quick-search" data-title="${esc(clean)}">Cue 搜片</button>`;
 
-        if (is115Mode && linked) {
+        if (isGuangyaMode && linked) {
           if (linked.status === "completed") {
-            badge = `<span class="badge ok">已入库 115</span>`;
+            badge = `<span class="badge ok">已入库光鸭</span>`;
             extraBtn = `<button type="button" class="ghost btn-sm" data-action="quick-search" data-title="${esc(clean)}">重搜</button>`;
           } else if (["queued", "submitting", "submitted", "downloading", "downloaded"].includes(linked.status)) {
-            badge = `<span class="badge blue">正在存 115</span>`;
+            badge = `<span class="badge blue">正在存光鸭</span>`;
             extraBtn = "";
           }
         } else if (w.status === "ready_magnet" && w.best_magnet) {
@@ -2751,13 +2742,13 @@
   function renderSheetDrawerHtml(animateRows = false) {
     const d = state.data;
     if (!d) return "";
-    const is115Mode = d.mode === "115";
+    const isGuangyaMode = d.mode === "guangya";
     const wl = d.watchlist || [];
     const tasks = (d.tasks || []).filter((t) => t.status !== "cancelled");
-    if (!is115Mode && state.sheetTab === "tasks") {
+    if (!isGuangyaMode && state.sheetTab === "tasks") {
       state.sheetTab = "watchlist";
     }
-    const isWl = !is115Mode || state.sheetTab !== "tasks";
+    const isWl = !isGuangyaMode || state.sheetTab !== "tasks";
     const sub = d.douban;
 
     let bodyHtml = "";
@@ -2765,7 +2756,7 @@
       if (d.demo_mode) {
         bodyHtml = `
           <div class="empty-row">
-            <span>当前为公开在线体验站（可直接搜片并复制 4K 磁力）。一行命令部署到你的电脑或飞牛 NAS 后，即可绑定豆瓣「想看」与 115 网盘全自动入库。</span>
+            <span>当前为公开在线体验站（可直接搜片并复制 4K 磁力）。一行命令部署到你的电脑或飞牛 NAS 后，即可绑定豆瓣「想看」与 光鸭云盘全自动入库。</span>
             <button type="button" class="primary btn-sm" data-action="open-settings-douban">两分钟部署到本机</button>
           </div>
         `;
@@ -2815,7 +2806,7 @@
           let subInfoHtml = `<span>${esc(t.folder || t.message || "")}</span>`;
 
           if (t.status === "completed") {
-            badge = `<span class="badge ok">已入库 115</span>`;
+            badge = `<span class="badge ok">已入库光鸭</span>`;
             actions = `
               <button type="button" class="text-link muted" data-action="focus-on-stage" data-key="task-${esc(t.id)}" data-clean="${esc(cleanMovieTitle(t.title).toLowerCase())}">舞台定位</button>
               <button type="button" class="text-link muted" data-action="task-delete" data-tid="${esc(t.id)}">移除记录</button>
@@ -2829,8 +2820,8 @@
             subInfoHtml = `<span>${esc(t.message || t.folder || "")}</span>`;
           } else if (t.status === "failed") {
             badge = `<span class="badge danger">失败</span>`;
-            // 优先醒目展示真实 115 错误原因，不再被 t.folder 短路吞掉
-            subInfoHtml = `<span class="task-err-text">${esc(t.message || "提交失败，请检查 115 登录态或离线配额")}</span>`;
+            // 优先醒目展示真实 光鸭错误原因，不再被 t.folder 短路吞掉
+            subInfoHtml = `<span class="task-err-text">${esc(t.message || "提交失败，请检查 光鸭登录态或离线配额")}</span>`;
             actions = `
               <button type="button" class="ghost btn-sm" data-action="task-retry" data-tid="${esc(t.id)}">重试</button>
               <button type="button" class="text-link danger" data-action="task-delete" data-tid="${esc(t.id)}">移除</button>
@@ -2859,15 +2850,15 @@
 
       bodyHtml = taskRows
         ? `<ul class="row-list ${animateRows ? "stagger-in" : ""}">${taskRows}</ul>`
-        : `<div class="empty-row">暂无 115 入库记录，搜到影片点“存 115”后会出现在这里。</div>`;
+        : `<div class="empty-row">暂无 光鸭入库记录，搜到影片点“存光鸭”后会出现在这里。</div>`;
     }
 
-    const headerTitle = is115Mode ? "我的片单与入库" : "我的想看片单";
-    const tabsHtml = is115Mode
+    const headerTitle = isGuangyaMode ? "我的片单与入库" : "我的想看片单";
+    const tabsHtml = isGuangyaMode
       ? `
         <div class="segmented compact" role="tablist">
           <button type="button" class="${isWl ? "active" : ""}" data-action="sheet-tab" data-tab="watchlist">豆瓣想看 (${wl.length})</button>
-          <button type="button" class="${!isWl ? "active" : ""}" data-action="sheet-tab" data-tab="tasks">115 入库 (${tasks.length})</button>
+          <button type="button" class="${!isWl ? "active" : ""}" data-action="sheet-tab" data-tab="tasks">光鸭入库 (${tasks.length})</button>
         </div>
       `
       : `<span class="drawer-sub num">${sub ? `共 ${wl.length} 部` : ""}</span>`;
@@ -2891,11 +2882,11 @@
 
   function openSheetDrawer(tab = "watchlist") {
     state.returnToSheet = null;
-    state.sheetTab = state.data?.mode === "115" ? tab : "watchlist";
+    state.sheetTab = state.data?.mode === "guangya" ? tab : "watchlist";
     openDrawerWithMode("sheet", renderSheetDrawerHtml(true), { historyDepth: 1 });
   }
 
-  /* ---------- 115 多通道扫码登录与目录浏览器 ---------- */
+  /* ---------- 光鸭云盘扫码登录与目录浏览器 ---------- */
 
   function isQrScopeMounted(scope) {
     return scope === "settings" ? Boolean(dialogEl && dialogEl.open && !state.dialogClosing) : state.view === "setup";
@@ -2910,22 +2901,21 @@
     state.qrPolling = false;
   }
 
-  async function startQrLogin(scope, appChannel = state.qrApp) {
+  async function startQrLogin(scope) {
     stopQrPoll();
-    state.qrApp = appChannel || "alipaymini";
     const sessionId = state.qrSessionId;
     state.qrScope = scope;
-    state.qr = { loading: true, app: state.qrApp, statusText: "正在获取 115 登录二维码..." };
+    state.qr = { loading: true, statusText: "正在获取光鸭云盘登录二维码..." };
     refreshQrSlot();
     try {
-      const tok = await api("/api/115/qr/start", { method: "POST", body: { app: state.qrApp } });
+      const tok = await api("/api/guangya/qr/start", { method: "POST", body: {} });
       if (sessionId !== state.qrSessionId || !isQrScopeMounted(scope)) return;
       state.qr = {
         ...tok,
         loading: false,
         done: false,
         expired: false,
-        statusText: "打开手机 115 App 扫一扫",
+        statusText: "打开手机光鸭云盘 App 扫一扫",
       };
       refreshQrSlot();
       scheduleQrPoll(sessionId);
@@ -2954,31 +2944,25 @@
     }
     if (!state.qr || state.qr.done || state.qr.expired || state.qrPolling) return;
     state.qrPolling = true;
-    const currentUid = state.qr.uid;
+    const currentSession = state.qr.session_id;
     const rootInput = $("#qr-root-input") || $("#settings-root-input") || $("#setup-root-input");
     const rootVal = (rootInput && rootInput.value.trim()) || state.data?.drive?.config?.root || "/Cue影音";
     try {
-      const res = await api("/api/115/qr/poll", {
+      const res = await api("/api/guangya/qr/poll", {
         method: "POST",
-        body: {
-          uid: state.qr.uid,
-          time: state.qr.time,
-          sign: state.qr.sign,
-          app: state.qr.app,
-          root: rootVal,
-        },
+        body: { session_id: state.qr.session_id, root: rootVal },
       });
-      if (sessionId !== state.qrSessionId || !state.qr || state.qr.uid !== currentUid) {
+      if (sessionId !== state.qrSessionId || !state.qr || state.qr.session_id !== currentSession) {
         state.qrPolling = false;
         return;
       }
       if (res.state === "confirmed") {
         stopQrPoll();
-        state.qr = { done: true, account: res.account, statusText: `已连上 115（${res.account}）` };
+        state.qr = { done: true, account: res.account, statusText: `已连上光鸭云盘（${res.account}）` };
         await loadState({ silent: true });
-        state.settingsMode = state.data?.mode || "115";
+        state.settingsMode = state.data?.mode || "guangya";
         refreshLiveSurfaces();
-        showToast(`已绑定 115（${res.account}）`);
+        showToast(`已绑定光鸭云盘（${res.account}）`);
         if (scope === "settings") {
           if (dialogEl.open && !state.dialogClosing) {
             renderSettingsDialog({ preserveDrafts: true });
@@ -3001,7 +2985,7 @@
       scheduleQrPoll(sessionId);
     } catch (err) {
       state.qrPolling = false;
-      if (sessionId !== state.qrSessionId || !state.qr || state.qr.uid !== currentUid) return;
+      if (sessionId !== state.qrSessionId || !state.qr || state.qr.session_id !== currentSession) return;
       // 仅后端明确返回 4xx 业务错误才终止二维码；Safari "Load failed" / Chrome "Failed to fetch" / Firefox "NetworkError" 等一切网络闪断均保持轮询
       if (err?.isHttpError && err.status >= 400 && err.status < 500) {
         stopQrPoll();
@@ -3030,10 +3014,6 @@
     }
     if (q.done) return `<div class="help ok">${esc(q.statusText)}</div>`;
 
-    const channelOpts = QR_CHANNEL_OPTIONS.map(
-      (opt) => `<option value="${esc(opt.value)}" ${state.qrApp === opt.value ? "selected" : ""}>${esc(opt.label)}</option>`
-    ).join("");
-
     const expiredOverlay = q.expired
       ? `
         <button type="button" class="qr-expired-mask" data-action="qr-retry" aria-label="点击刷新二维码">
@@ -3046,17 +3026,12 @@
     return `
       <div class="qr-panel">
         <div class="qr-frame">
-          <img class="qr-img" src="${esc(q.image_url)}" alt="115 登录二维码" loading="lazy" decoding="async" />
+          <img class="qr-img" src="${esc(q.image_url)}" alt="光鸭登录二维码" loading="lazy" decoding="async" />
           ${expiredOverlay}
         </div>
         <div class="qr-info">
           <div class="qr-status">${esc(q.statusText)}</div>
-          <div class="qr-channel-row">
-            <select id="qr-channel-select" class="select qr-channel-select" aria-label="115 登录通道">
-              ${channelOpts}
-            </select>
-          </div>
-          <div class="qr-hint">统一使用手机 115 App 扫一扫确认即可；默认小程序通道不会顶掉 NAS 上的网页或电视端会话。</div>
+          <div class="qr-hint">使用手机光鸭云盘 App 扫一扫确认即可，登录态只保存在这台设备本地。</div>
           <div class="btn-row">
             <button type="button" class="ghost btn-sm" data-action="qr-retry">刷新二维码</button>
             <button type="button" class="text-link muted" data-action="qr-cancel">收起</button>
@@ -3076,7 +3051,7 @@
     state.folderBrowser = { scope, path, folders: [], loading: true, error: "" };
     refreshFolderSlot();
     try {
-      const res = await api(`/api/115/folders?path=${encodeURIComponent(path)}`);
+      const res = await api(`/api/guangya/folders?path=${encodeURIComponent(path)}`);
       if (reqSeq !== state.folderReqSeq) return;
       state.folderBrowser = {
         scope,
@@ -3108,7 +3083,7 @@
   function renderFolderBrowserHtml() {
     const fb = state.folderBrowser;
     if (!fb) return "";
-    if (fb.loading) return `<div class="folder-picker"><div class="help">正在读取 115 目录...</div></div>`;
+    if (fb.loading) return `<div class="folder-picker"><div class="help">正在读取 光鸭目录...</div></div>`;
     if (fb.error) return `<div class="folder-picker"><div class="help error">${esc(fb.error)}</div></div>`;
     const up = parentPath(fb.path);
     const items = fb.folders
@@ -3157,9 +3132,9 @@
     const doubanVal = prevDoubanDraft !== undefined ? prevDoubanDraft : d.douban ? d.douban.user_id : "";
     const drive = d.drive;
     const rootVal = drive?.config?.root || "/Cue影音";
-    const is115 = state.setupMode === "115";
+    const isGuangya = state.setupMode === "guangya";
 
-    const driveBlock = is115
+    const driveBlock = isGuangya
       ? drive
         ? `
           <div class="connected-bar">
@@ -3169,11 +3144,11 @@
             </div>
             <div class="row-actions">
               <button type="button" class="text-link" data-action="qr-start" data-scope="setup">重新扫码</button>
-              ${drive.kind === "p115" ? `<button type="button" class="text-link danger" data-action="unbind-115">解绑 115</button>` : ""}
+              ${drive.kind === "guangya" ? `<button type="button" class="text-link danger" data-action="unbind-guangya">解绑光鸭云盘</button>` : ""}
             </div>
           </div>
           <div class="stack">
-            <label class="field-label" for="setup-root-input">影片保存到 115 的哪个目录（飞牛影视或 Infuse 直接挂该目录）</label>
+            <label class="field-label" for="setup-root-input">影片保存到光鸭云盘 的哪个目录（飞牛影视或 Infuse 直接挂该目录）</label>
             <div class="input-row">
               <input id="setup-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="/Cue影音" />
               <button type="button" class="ghost btn-sm" data-action="folder-browse" data-scope="setup">选择目录</button>
@@ -3183,15 +3158,15 @@
           <div id="qr-slot">${state.qrScope === "setup" ? renderQrBlockHtml() : ""}</div>
         `
         : `
-          <div class="step-desc">手机打开 115 App 扫一下码，自动把找到的 4K / 1080P 影片存进网盘目录，飞牛影视或 Infuse 就能直接看。</div>
+          <div class="step-desc">手机打开 光鸭云盘 App 扫一下码，自动把找到的 4K / 1080P 影片存进网盘目录，飞牛影视或 Infuse 就能直接看。</div>
           <div class="input-row">
-            <input id="qr-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="默认保存目录：/Cue影音" aria-label="115 保存目录" />
-            <button type="button" class="primary" data-action="qr-start" data-scope="setup">扫码绑定 115</button>
+            <input id="qr-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="默认保存目录：/Cue影音" aria-label="光鸭云盘保存目录" />
+            <button type="button" class="primary" data-action="qr-start" data-scope="setup">扫码绑定光鸭云盘</button>
           </div>
           <div id="qr-slot">${state.qrScope === "setup" ? renderQrBlockHtml() : ""}</div>
         `
       : `
-          <div class="step-desc">不需要 115 也不需要 NAS。搜片和豆瓣追更都会自动整理好高清磁力链，点一下直接复制或唤起本机下载器。</div>
+          <div class="step-desc">不需要光鸭云盘 也不需要 NAS。搜片和豆瓣追更都会自动整理好高清磁力链，点一下直接复制或唤起本机下载器。</div>
         `;
 
     contentEl.innerHTML = `
@@ -3214,17 +3189,17 @@
         <section class="step-block">
           <div class="step-kicker">第 2 步</div>
           <h2 class="step-title">片子找到后放哪里</h2>
-          <p class="step-desc">有 115 网盘走全自动入库；没有网盘就走纯复制磁力模式，界面清爽无多余提示。</p>
+          <p class="step-desc">有 光鸭云盘走全自动入库；没有网盘就走纯复制磁力模式，界面清爽无多余提示。</p>
           <div class="segmented" role="tablist" aria-label="保存方式">
-            <button type="button" role="tab" aria-selected="${is115}" class="${is115 ? "active" : ""}" data-action="setup-mode" data-mode="115">115 网盘全自动</button>
-            <button type="button" role="tab" aria-selected="${!is115}" class="${!is115 ? "active" : ""}" data-action="setup-mode" data-mode="magnet">纯复制磁力</button>
+            <button type="button" role="tab" aria-selected="${isGuangya}" class="${isGuangya ? "active" : ""}" data-action="setup-mode" data-mode="guangya">光鸭云盘全自动</button>
+            <button type="button" role="tab" aria-selected="${!isGuangya}" class="${!isGuangya ? "active" : ""}" data-action="setup-mode" data-mode="magnet">纯复制磁力</button>
           </div>
           <div class="mode-panel">${driveBlock}</div>
         </section>
 
         <div class="setup-footer">
           <button type="button" class="text-link muted" data-action="setup-skip">返回海报舞台 ›</button>
-          <button type="button" class="primary" id="setup-finish-btn" data-action="setup-finish">${is115 ? (drive ? "完成并进入 Cue" : "扫码后点击完成") : "进入 Cue"}</button>
+          <button type="button" class="primary" id="setup-finish-btn" data-action="setup-finish">${isGuangya ? (drive ? "完成并进入 Cue" : "扫码后点击完成") : "进入 Cue"}</button>
         </div>
         <p class="help" style="margin:14px 4px 0;opacity:0.65;font-size:12px;line-height:1.55;text-align:center;">免责声明：Cue 仅为开源本地媒体库自动化管理工具，不存储或传播任何音视频文件，仅供个人技术学习与管理合法享有版权的内容，请支持正版。</p>
       </div>
@@ -3404,7 +3379,7 @@ volumes:
         </div>
         <div class="dialog-body">
           <section class="setting-group" style="padding-bottom:12px;">
-            <p class="step-desc" style="margin:0;">公开体验站已开放 3D 海报舞台与 4K 搜片复制磁力。<strong>115 扫码与豆瓣 24 小时自动入库</strong>仅在你自己的设备上运行，凭据 100% 加密保存在本地。</p>
+            <p class="step-desc" style="margin:0;">公开体验站已开放 3D 海报舞台与 4K 搜片复制磁力。<strong>光鸭扫码与豆瓣 24 小时自动入库</strong>仅在你自己的设备上运行，凭据 100% 加密保存在本地。</p>
           </section>
 
           <section class="setting-group" style="padding:12px 0;">
@@ -3446,15 +3421,15 @@ volumes:
     }
     const sub = d.douban;
     const drive = d.drive;
-    const is115 = state.settingsMode === "115";
+    const isGuangya = state.settingsMode === "guangya";
     const rootVal = drive?.config?.root || "/Cue影音";
-    const sources = (d.connections || []).filter((c) => c.kind !== "p115" && c.kind !== "cd2");
+    const sources = (d.connections || []).filter((c) => c.kind !== "guangya" && c.kind !== "cd2");
     const cd2s = (d.connections || []).filter((c) => c.kind === "cd2");
     const baselineCount = (d.watchlist || []).filter(
       (w) => w.status === "baseline" || w.status === "needs_review"
     ).length;
 
-    const modeSection = is115
+    const modeSection = isGuangya
       ? drive
         ? `
           <div class="mode-panel">
@@ -3465,7 +3440,7 @@ volumes:
               </div>
               <div class="row-actions">
                 <button type="button" class="text-link" data-action="qr-start" data-scope="settings">换号重扫</button>
-                ${drive.kind === "p115" ? `<button type="button" class="text-link danger" data-action="unbind-115">退出 / 解绑 115</button>` : ""}
+                ${drive.kind === "guangya" ? `<button type="button" class="text-link danger" data-action="unbind-guangya">退出 / 解绑光鸭云盘</button>` : ""}
               </div>
             </div>
             <div class="stack">
@@ -3482,17 +3457,17 @@ volumes:
         `
         : `
           <div class="mode-panel">
-            <p class="step-desc">扫码直连 115 网盘，搜片和豆瓣想看自动离线入库，不需要装 CloudDrive2。</p>
+            <p class="step-desc">扫码直连 光鸭云盘，搜片和豆瓣想看自动离线入库，不需要装 CloudDrive2。</p>
             <div class="input-row">
-              <input id="qr-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="/Cue影音" aria-label="115 保存目录" />
-              <button type="button" class="primary btn-sm" data-action="qr-start" data-scope="settings">扫码绑定 115</button>
+              <input id="qr-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="/Cue影音" aria-label="光鸭云盘保存目录" />
+              <button type="button" class="primary btn-sm" data-action="qr-start" data-scope="settings">扫码绑定光鸭云盘</button>
             </div>
             <div id="qr-slot">${state.qrScope === "settings" ? renderQrBlockHtml() : ""}</div>
           </div>
         `
       : `
           <div class="mode-panel">
-            <p class="step-desc">纯复制磁力模式：不依赖 115 和 NAS，搜片和豆瓣监测都只提取高清磁力链，一键复制或唤起本机下载器。</p>
+            <p class="step-desc">纯复制磁力模式：不依赖光鸭云盘 和 NAS，搜片和豆瓣监测都只提取高清磁力链，一键复制或唤起本机下载器。</p>
             ${
               d.mode === "magnet"
                 ? `<button type="button" class="ghost btn-sm" disabled>当前已是此模式</button>`
@@ -3584,8 +3559,8 @@ volumes:
             <h3 class="setting-title">2. 影片去向</h3>
           </div>
           <div class="segmented" role="tablist" aria-label="影片去向">
-            <button type="button" role="tab" aria-selected="${is115}" class="${is115 ? "active" : ""}" data-action="settings-mode" data-mode="115">115 网盘全自动</button>
-            <button type="button" role="tab" aria-selected="${!is115}" class="${!is115 ? "active" : ""}" data-action="settings-mode" data-mode="magnet">纯复制磁力</button>
+            <button type="button" role="tab" aria-selected="${isGuangya}" class="${isGuangya ? "active" : ""}" data-action="settings-mode" data-mode="guangya">光鸭云盘全自动</button>
+            <button type="button" role="tab" aria-selected="${!isGuangya}" class="${!isGuangya ? "active" : ""}" data-action="settings-mode" data-mode="magnet">纯复制磁力</button>
           </div>
           ${modeSection}
         </section>
@@ -3693,17 +3668,17 @@ volumes:
                 <input id="imp-title" class="input" type="text" placeholder="片名，例如 沙丘 2 2024" required />
                 <input id="imp-magnet" class="input" type="text" placeholder="magnet:?xt=urn:btih:..." required />
                 <div class="btn-row">
-                  <button type="submit" class="ghost btn-sm">${d.mode === "115" && d.has_115 ? "存到 115" : "保存到本地列表"}</button>
+                  <button type="submit" class="ghost btn-sm">${d.mode === "guangya" && d.has_guangya ? "存到光鸭云盘" : "保存到本地列表"}</button>
                 </div>
               </form>
             </div>
 
             <div class="sub-block">
               <h4>旧版 CloudDrive2（CD2）兼容</h4>
-              ${cd2ListHtml ? `<ul class="row-list">${cd2ListHtml}</ul>` : `<p class="help">普通用户直接用上方 115 扫码即可，无需配置 CD2。</p>`}
+              ${cd2ListHtml ? `<ul class="row-list">${cd2ListHtml}</ul>` : `<p class="help">普通用户直接用上方 光鸭扫码即可，无需配置 CD2。</p>`}
               <form id="add-cd2-form" class="stack">
                 <input id="cd2-url" class="input" type="url" placeholder="http://192.168.x.x:19798" required />
-                <input id="cd2-root" class="input" type="text" placeholder="/115open/电影" required />
+                <input id="cd2-root" class="input" type="text" placeholder="/光鸭云盘/电影" required />
                 <input id="cd2-token" class="input" type="password" placeholder="CD2 API Token（可选）" />
                 <div class="btn-row">
                   <button type="submit" class="ghost btn-sm">保存 CD2 连接</button>
@@ -3777,7 +3752,7 @@ volumes:
       state.cachedDiagText = "";
     }
     if (!silent) {
-      state.setupMode = data.has_115 ? "115" : data.mode || "magnet";
+      state.setupMode = data.has_guangya ? "guangya" : data.mode || "magnet";
       // 开箱第 0 秒直达满血 3D Cover Flow 海报舞台，仅当非演示模式且 URL 显式带 #setup 才进向导页
       const wantSetup = !data.demo_mode && window.location.hash === "#setup";
       state.view = wantSetup ? "setup" : "home";
@@ -3956,7 +3931,7 @@ volumes:
       app: "Cue",
       version: d.version || "",
       mode: d.mode || "",
-      has_115: Boolean(d.has_115),
+      has_guangya: Boolean(d.has_guangya),
       subscriptions: d.douban ? 1 : 0,
       watchlist_count: (d.watchlist || []).length,
       tasks_count: (d.tasks || []).length,
@@ -4005,23 +3980,23 @@ volumes:
         return;
       }
     }
-    if (state.setupMode === "115") {
-      if (!state.data?.has_115) {
-        showToast("请先点上方“扫码绑定 115”，或切到“纯复制磁力”模式");
+    if (state.setupMode === "guangya") {
+      if (!state.data?.has_guangya) {
+        showToast("请先点上方“扫码绑定光鸭云盘”，或切到“纯复制磁力”模式");
         if (finishBtn) finishBtn.textContent = origText;
         return;
       }
       const rootInput = ($("#setup-root-input")?.value || "").trim();
       if (rootInput && rootInput !== state.data?.drive?.config?.root) {
         try {
-          await api("/api/115/folder", { method: "POST", body: { root: rootInput, create: true } });
+          await api("/api/guangya/folder", { method: "POST", body: { root: rootInput, create: true } });
         } catch (err) {
           showToast(sanitizeUserErrorMessage(err, "目录保存失败"));
           if (finishBtn) finishBtn.textContent = origText;
           return;
         }
       }
-      await api("/api/cue/mode", { method: "POST", body: { mode: "115", setup_done: true } });
+      await api("/api/cue/mode", { method: "POST", body: { mode: "guangya", setup_done: true } });
     } else {
       await api("/api/cue/mode", { method: "POST", body: { mode: "magnet", setup_done: true } });
     }
@@ -4190,17 +4165,17 @@ volumes:
         if (window.location.hash === "#setup") history.replaceState(null, "", "#home");
         await loadState({ silent: false });
       } else if (action === "qr-start") {
-        await startQrLogin(btn.dataset.scope || "settings", state.qrApp);
+        await startQrLogin(btn.dataset.scope || "settings");
       } else if (action === "qr-retry") {
-        await startQrLogin(state.qrScope || "settings", state.qrApp);
+        await startQrLogin(state.qrScope || "settings");
       } else if (action === "qr-cancel") {
         stopQrPoll();
         state.qr = null;
         refreshQrSlot();
-      } else if (action === "unbind-115") {
+      } else if (action === "unbind-guangya") {
         btn.disabled = true;
         try {
-          await api("/api/cue/115", { method: "DELETE" });
+          await api("/api/cue/guangya", { method: "DELETE" });
           stopQrPoll();
           state.qr = null;
           state.folderBrowser = null;
@@ -4209,7 +4184,7 @@ volumes:
           refreshLiveSurfaces();
           if (dialogEl.open) renderSettingsDialog();
           else if (state.view === "setup") renderSetupView({ animate: false });
-          showToast("已解绑 115 网盘，自动切回纯复制磁力模式");
+          showToast("已解绑 光鸭云盘，自动切回纯复制磁力模式");
         } finally {
           if (btn.isConnected) btn.disabled = false;
         }
@@ -4223,8 +4198,8 @@ volumes:
         const scope = state.folderBrowser?.scope || "settings";
         btn.disabled = true;
         try {
-          if (state.data?.has_115) {
-            await api("/api/115/folder", { method: "POST", body: { root: picked, create: false } });
+          if (state.data?.has_guangya) {
+            await api("/api/guangya/folder", { method: "POST", body: { root: picked, create: false } });
             await loadState({ silent: true });
           }
           const inp = scope === "setup" ? $("#setup-root-input") : $("#settings-root-input");
@@ -4232,7 +4207,7 @@ volumes:
           state.folderReqSeq += 1;
           state.folderBrowser = null;
           refreshFolderSlot();
-          if (state.data?.has_115) {
+          if (state.data?.has_guangya) {
             refreshLiveSurfaces();
             if (dialogEl.open && !state.dialogClosing) renderSettingsDialog({ preserveDrafts: true });
             showToast(`已切换保存目录至 ${picked}`);
@@ -4251,7 +4226,7 @@ volumes:
         if (!root || btn.disabled) return;
         btn.disabled = true;
         try {
-          await api("/api/115/folder", { method: "POST", body: { root, create: true } });
+          await api("/api/guangya/folder", { method: "POST", body: { root, create: true } });
           await loadState({ silent: true });
           refreshLiveSurfaces();
           showToast(`已切换保存目录至 ${root}`);
@@ -4268,11 +4243,11 @@ volumes:
           state.folderReqSeq += 1;
           state.folderBrowser = null;
           state.settingsMode = btn.dataset.mode;
-          if (state.settingsMode === "115" && state.data?.has_115 && state.data?.mode !== "115") {
-            await api("/api/cue/mode", { method: "POST", body: { mode: "115", setup_done: true } });
+          if (state.settingsMode === "guangya" && state.data?.has_guangya && state.data?.mode !== "guangya") {
+            await api("/api/cue/mode", { method: "POST", body: { mode: "guangya", setup_done: true } });
             await loadState({ silent: true });
             refreshLiveSurfaces();
-            showToast("已切换为 115 自动入库模式");
+            showToast("已切换为 光鸭自动入库模式");
           } else if (state.settingsMode === "magnet" && state.data?.mode !== "magnet") {
             await api("/api/cue/mode", { method: "POST", body: { mode: "magnet", setup_done: true } });
             await loadState({ silent: true });
@@ -4319,13 +4294,13 @@ volumes:
         if (hadDrawer && state.overlayDepth > 1) popOverlayHistoryTo(1);
         closeDrawer({ keepHistory: hadDrawer });
         openSettingsDialog({ openAdvanced: true });
-      } else if (action === "open-115-bind") {
+      } else if (action === "open-guangya-bind") {
         const hadDrawer = Boolean(state.drawerMode);
         if (hadDrawer && state.overlayDepth > 1) popOverlayHistoryTo(1);
         closeDrawer({ keepHistory: hadDrawer });
         openSettingsDialog();
         if (!state.data?.demo_mode) {
-          state.settingsMode = "115";
+          state.settingsMode = "guangya";
           renderSettingsDialog();
         }
       } else if (action === "reopen-setup") {
@@ -4338,7 +4313,7 @@ volumes:
         setTimeout(() => {
           contentEl.classList.remove("view-fading");
           state.view = "setup";
-          state.setupMode = state.data?.has_115 ? "115" : state.data?.mode || "115";
+          state.setupMode = state.data?.has_guangya ? "guangya" : state.data?.mode || "guangya";
           renderSetupView({ animate: true });
         }, 200);
       } else if (action === "copy-lan-url") {
@@ -4383,7 +4358,7 @@ volumes:
           drawerContent.innerHTML = renderSearchDrawerHtml(true);
           prewarmVisibleSearchMagnets(state.searchSeq);
         }
-      } else if (action === "save-115") {
+      } else if (action === "save-guangya") {
         const rid = btn.dataset.rid;
         btn.disabled = true;
         const oldText = btn.textContent;
@@ -4395,22 +4370,22 @@ volumes:
             const hit = (state.searchResults?.items || []).find((x) => x.id === rid);
             if (hit && task.info_hash) hit.info_hash = task.info_hash;
           }
-          // 局部原地立即变更为“正在存 115”，零滚动跳动
+          // 局部原地立即变更为“正在存光鸭”，零滚动跳动
           if (btn.isConnected) {
             const badgeEl = document.createElement("span");
             badgeEl.className = "badge blue num";
-            badgeEl.textContent = "正在存 115";
+            badgeEl.textContent = "正在存光鸭";
             btn.replaceWith(badgeEl);
           }
           await loadState({ silent: true });
           refreshLiveSurfaces();
-          showToast("已提交到 115 离线下载");
+          showToast("已提交到 光鸭离线下载");
         } catch (err) {
           if (btn.isConnected) {
             btn.disabled = false;
             btn.textContent = oldText;
           }
-          showToast(sanitizeUserErrorMessage(err, "提交 115 失败"));
+          showToast(sanitizeUserErrorMessage(err, "提交光鸭 失败"));
         }
       } else if (action === "copy-magnet") {
         const rid = btn.dataset.rid;
@@ -4598,7 +4573,7 @@ volumes:
           });
           await loadState({ silent: true });
           refreshLiveSurfaces();
-          showToast("已重新提交到 115");
+          showToast("已重新提交到光鸭云盘");
         } finally {
           if (btn.isConnected) btn.disabled = false;
         }
@@ -4821,11 +4796,11 @@ volumes:
       if (submitBtn) submitBtn.disabled = true;
       try {
         const item = await api("/api/import", { method: "POST", body: { title, magnet } });
-        if (state.data?.mode === "115" && state.data?.has_115) {
+        if (state.data?.mode === "guangya" && state.data?.has_guangya) {
           await api("/api/tasks", { method: "POST", body: { resource_id: item.id } });
           await loadState({ silent: true });
           refreshLiveSurfaces();
-          showToast("已提交到 115 离线下载");
+          showToast("已提交到 光鸭离线下载");
         } else {
           showToast("已保存到本地索引，搜片时可直接找到");
         }
@@ -4848,7 +4823,7 @@ volumes:
       try {
         await api("/api/connections", {
           method: "POST",
-          body: { name: "CD2 · 115", kind: "cd2", config, enabled: true },
+          body: { name: "CD2 · 光鸭云盘", kind: "cd2", config, enabled: true },
         });
         await loadState({ silent: true });
         refreshLiveSurfaces();
@@ -4863,11 +4838,6 @@ volumes:
   });
 
   document.addEventListener("change", async (e) => {
-    if (e.target.id === "qr-channel-select") {
-      const nextChannel = e.target.value || "alipaymini";
-      await startQrLogin(state.qrScope || "settings", nextChannel);
-      return;
-    }
     if (e.target.id === "import-client-json") {
       const file = e.target.files?.[0];
       if (!file) return;
@@ -5014,7 +4984,7 @@ volumes:
       if (state.drawerMode) closeDrawer();
       state.view = nextView;
       if (nextView === "setup") {
-        state.setupMode = d.has_115 ? "115" : d.mode || "magnet";
+        state.setupMode = d.has_guangya ? "guangya" : d.mode || "magnet";
         renderSetupView({ animate: true });
       } else {
         renderHomeView({ animate: true, choreo: "intro" });

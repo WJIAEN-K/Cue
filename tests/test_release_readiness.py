@@ -76,7 +76,7 @@ def test_demo_mode_allows_search_and_blocks_all_private_mutations(tmp_path):
     st = client.get("/api/cue/state").json()
     assert st["demo_mode"] is True
     assert st["mode"] == "magnet"
-    assert st["has_115"] is False
+    assert st["has_guangya"] is False
 
     sr = client.get("/api/search?q=星际穿越")
     assert sr.status_code == 200
@@ -89,8 +89,8 @@ def test_demo_mode_allows_search_and_blocks_all_private_mutations(tmp_path):
 
     for method, path, payload in [
         ("POST", "/api/cue/douban", {"input": "ahbei", "enabled": True}),
-        ("POST", "/api/cue/mode", {"mode": "115", "setup_done": True}),
-        ("POST", "/api/115/qr/start", {"app": "alipaymini"}),
+        ("POST", "/api/cue/mode", {"mode": "guangya", "setup_done": True}),
+        ("POST", "/api/guangya/qr/start", {}),
         ("POST", "/api/connections", {"name": "x", "kind": "json", "config": {"url": "https://a.com"}}),
         ("POST", "/api/tasks", {"resource_id": rid}),
     ]:
@@ -229,13 +229,13 @@ def test_deleting_or_cancelling_task_releases_watchlist_and_promotes_ready_magne
     store = app.state.store
     engine = app.state.engine
     drive = store.save_connection(
-        {"name": "115", "kind": "p115", "config": {"cookie": "UID=1_A_1", "root": "/Cue影音"}}
+        {"name": "光鸭云盘", "kind": "guangya", "config": {"access_token": "tok", "root": "/Cue影音"}}
     )
     sub = store.save_subscription({"name": "豆瓣", "user_id": "u1", "statuses": ["wish"], "initialized": True})
     engine.ingest(sub["id"], [{"subject_id": "100", "title": "星际穿越", "year": 2014}])
     wl = store.watchlist()[0]
 
-    # Simulate ready_magnet promoted when switching to 115
+    # Simulate ready_magnet promoted when switching to GuangYaPan
     mag = "magnet:?xt=urn:btih:" + "4d" * 20
     with store.db() as db:
         db.execute("UPDATE watchlist SET status='ready_magnet', best_magnet=? WHERE id=?", (mag, wl["id"]))

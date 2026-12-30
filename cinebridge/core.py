@@ -622,7 +622,7 @@ class Store:
 
         cid = obj.get("id") or uuid.uuid4().hex
         kind = obj["kind"]
-        if kind not in ("alist", "json", "cd2", "gateway", "p115"):
+        if kind not in ("alist", "json", "cd2", "gateway", "guangya"):
             raise ValueError("未知连接类型")
         with self.write_db() as db:
             config = dict(obj.get("config", {}))
@@ -630,17 +630,17 @@ class Store:
                 old_row = db.execute("SELECT * FROM connections WHERE id=?", (cid,)).fetchone()
                 old = self._decode_connection(old_row, private=True) if old_row else None
                 if old and not old.get("broken") and old["kind"] == kind:
-                    if kind == "p115":
-                        for field in ("cookie", "account", "uid"):
+                    if kind == "guangya":
+                        for field in ("access_token", "refresh_token", "account", "uid", "client_id", "device_id", "token_expires_at"):
                             if not config.get(field):
                                 config[field] = old["config"].get(field, "")
                     else:
                         for field in ("token",) if kind == "gateway" else ("token", "username", "password"):
                             if not config.get(field):
                                 config[field] = old["config"].get(field, "")
-            if kind == "p115":
-                if not config.get("cookie"):
-                    raise ValueError("请先用 115 App 扫码登录")
+            if kind == "guangya":
+                if not config.get("access_token") and not config.get("refresh_token"):
+                    raise ValueError("请先用光鸭云盘 App 扫码登录")
                 config["root"] = normalize_cloud_path(config.get("root"), default="/Cue影音")
             else:
                 url = urlsplit(config.get("url", ""))
@@ -667,6 +667,22 @@ class Store:
             saved_row = db.execute("SELECT * FROM connections WHERE id=?", (cid,)).fetchone()
         return self._decode_connection(saved_row, private=False)
 
+    def update_connection_config(self, cid, updates):
+        """Merge credential updates (e.g. rotated GuangYaPan tokens) into a connection."""
+        with self.write_db() as db:
+            row = db.execute("SELECT * FROM connections WHERE id=?", (cid,)).fetchone()
+            if not row:
+                return None
+            conn = self._decode_connection(row, private=True)
+            if conn.get("broken"):
+                return None
+            cfg = dict(conn["config"])
+            cfg.update({k: str(v) for k, v in updates.items() if v not in (None, "")})
+            encrypted = self.cipher.encrypt(json.dumps(cfg).encode()).decode()
+            db.execute("UPDATE connections SET config=? WHERE id=?", (encrypted, cid))
+            saved_row = db.execute("SELECT * FROM connections WHERE id=?", (cid,)).fetchone()
+        return self._decode_connection(saved_row, private=False)
+
     def _decode_connection(self, row, private=False):
         out = dict(row)
         try:
@@ -685,7 +701,12 @@ class Store:
             return out
         if not private:
             out["has_token"] = bool(out["config"].pop("token", None))
-            out["has_cookie"] = bool(out["config"].pop("cookie", None))
+            _access = out["config"].pop("access_token", None)
+            _refresh = out["config"].pop("refresh_token", None)
+            out["has_cookie"] = bool(_access or _refresh)
+            out["config"].pop("client_id", None)
+            out["config"].pop("device_id", None)
+            out["config"].pop("token_expires_at", None)
             out["has_login"] = bool(out["config"].pop("username", None))
             out["config"].pop("password", None)
         return out
@@ -765,13 +786,13 @@ class Store:
                 (next_status, tid),
             )
 
-    def unbind_p115(self):
+    def unbind_guangya(self):
         now = time.time()
         with self.write_db() as db:
-            p115_ids = [
-                r[0] for r in db.execute("SELECT id FROM connections WHERE kind='p115'").fetchall()
+            guangya_ids = [
+                r[0] for r in db.execute("SELECT id FROM connections WHERE kind='guangya'").fetchall()
             ]
-            for cid in p115_ids:
+            for cid in guangya_ids:
                 active_tids = [
                     r[0]
                     for r in db.execute(
@@ -785,13 +806,13 @@ class Store:
                         (tid,),
                     )
                 db.execute(
-                    "UPDATE tasks SET status='cancelled',message='已解绑 115 连接',updated=? "
+                    "UPDATE tasks SET status='cancelled',message='已解绑光鸭云盘连接',updated=? "
                     "WHERE downloader_id=? AND status NOT IN ('completed','cancelled')",
                     (now, cid),
                 )
                 db.execute("DELETE FROM connections WHERE id=?", (cid,))
             fallback_row = db.execute(
-                "SELECT id FROM connections WHERE kind IN ('p115','cd2') AND enabled=1 ORDER BY rowid LIMIT 1"
+                "SELECT id FROM connections WHERE kind IN ('guangya','cd2') AND enabled=1 ORDER BY rowid LIMIT 1"
             ).fetchone()
             fallback_drive_id = fallback_row[0] if fallback_row else ""
             for (raw_sub,) in db.execute("SELECT data FROM subscriptions ORDER BY rowid").fetchall():
@@ -799,14 +820,14 @@ class Store:
                     sub = json.loads(raw_sub)
                 except ValueError:
                     continue
-                if sub.get("downloader_id") in p115_ids or (not fallback_drive_id and sub.get("auto_download")):
+                if sub.get("downloader_id") in guangya_ids or (not fallback_drive_id and sub.get("auto_download")):
                     if fallback_drive_id and sub.get("auto_download"):
                         sub["downloader_id"] = fallback_drive_id
                     else:
                         sub["auto_download"] = False
                         sub["downloader_id"] = ""
                     db.execute("UPDATE subscriptions SET data=? WHERE id=?", (json.dumps(sub), sub["id"]))
-        return p115_ids
+        return guangya_ids
 
     @staticmethod
     def _decode_task(row):

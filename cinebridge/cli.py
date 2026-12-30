@@ -13,7 +13,7 @@ import httpx
 
 
 def parser():
-    p = argparse.ArgumentParser(prog="cinebridge", description="Cue · 搜片、豆瓣追更、115 自动入库")
+    p = argparse.ArgumentParser(prog="cinebridge", description="Cue · 搜片、豆瓣追更、光鸭云盘自动入库")
     p.add_argument("--url", default=os.environ.get("CINEBRIDGE_URL", "http://127.0.0.1:8766"))
     p.add_argument(
         "--data", default=os.environ.get("CINEBRIDGE_DATA", str(Path.home() / ".local/share/cinebridge"))

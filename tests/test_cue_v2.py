@@ -1,4 +1,4 @@
-"""Cue 2.0 consumer-first tests: 2-step setup, native 115 QR & direct API, magnet mode, diagnostics."""
+"""Cue 2.0 consumer-first tests: 2-step setup, native GuangYaPan QR & direct API, magnet mode, diagnostics."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from cinebridge import app as app_mod
 from cinebridge.app import create_app, extract_douban_user_id
 from cinebridge.core import Store
 from cinebridge.engine import Engine
-from cinebridge.p115 import P115Direct
+from cinebridge.guangya import GuangyaDirect
 
 SAMPLE_MAGNET = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Dune.2024.2160p"
 
@@ -32,15 +32,15 @@ def test_cue_first_run_and_magnet_mode(tmp_path):
     assert r.status_code == 200
     st = r.json()
     assert st["setup_done"] is False
-    assert st["has_115"] is False
+    assert st["has_guangya"] is False
 
-    # Switch to magnet-only mode (no NAS, no 115)
+    # Switch to magnet-only mode (no NAS, no GuangYaPan)
     r2 = client.post("/api/cue/mode", json={"mode": "magnet", "setup_done": True})
     assert r2.status_code == 200
     st2 = r2.json()
     assert st2["setup_done"] is True
     assert st2["mode"] == "magnet"
-    assert st2["has_115"] is False
+    assert st2["has_guangya"] is False
 
 
 def test_cue_douban_url_bind_and_unbind(tmp_path, monkeypatch):
@@ -69,34 +69,41 @@ def test_cue_douban_url_bind_and_unbind(tmp_path, monkeypatch):
     assert client.get("/api/cue/state").json()["douban"] is None
 
 
-def test_cue_115_qr_flow_and_redaction(tmp_path, monkeypatch):
+
+def test_cue_guangya_qr_flow_and_redaction(tmp_path, monkeypatch):
     app = create_app(tmp_path, worker=False)
     monkeypatch.setattr(app.state.engine, "sync", lambda sid: None)
 
     monkeypatch.setattr(
         app_mod,
         "qr_start",
-        lambda app_name="alipaymini": {
-            "uid": "qruid12345678",
-            "time": 1700000000,
-            "sign": "sigxyz",
-            "app": app_name,
+        lambda: {
+            "device_code": "device-secret-code",
+            "user_code": "ABCD-EFGH",
+            "verification_uri": "https://www.guangyapan.com/device?user_code=ABCD-EFGH",
+            "expires_in": 300,
+            "interval": 2,
+            "client_id": "test-client",
+            "device_id": "d" * 32,
         },
     )
-    monkeypatch.setattr(app_mod, "qr_image", lambda uid, app_name="alipaymini": b"\x89PNG\r\n\x1a\nFAKEPNG")
     monkeypatch.setattr(
         app_mod,
         "qr_poll",
-        lambda uid, t, s, a: {
+        lambda device_code, client_id, device_id: {
             "state": "confirmed",
-            "cookie": "UID=12345_A1_1; CID=secretcid; SEID=secretseid",
+            "access_token": "secret-access-token",
+            "refresh_token": "secret-refresh-token",
+            "expires_in": 3600,
             "account": "测试影迷",
-            "user_id": "12345",
+            "uid": "12345",
+            "client_id": client_id,
+            "device_id": device_id,
         },
     )
 
-    class DummyP115:
-        def __init__(self, cfg):
+    class DummyGuangya:
+        def __init__(self, cfg, **kwargs):
             self.cfg = cfg
 
         def prepare(self, root):
@@ -111,134 +118,118 @@ def test_cue_115_qr_flow_and_redaction(tmp_path, monkeypatch):
         def close(self):
             pass
 
-    monkeypatch.setattr(app_mod, "P115Direct", DummyP115)
+    monkeypatch.setattr(app_mod, "GuangyaDirect", DummyGuangya)
 
     client = TestClient(app)
-    # Bind Douban first in magnet mode
     client.post("/api/cue/douban", json={"input": "11223344", "enabled": True})
 
-    # Start QR
-    s = client.post("/api/115/qr/start", json={"app": "alipaymini"})
+    s = client.post("/api/guangya/qr/start", json={})
     assert s.status_code == 200
     tok = s.json()
-    assert tok["image_url"].startswith("/api/115/qr/image?uid=qruid12345678")
+    assert tok["image_url"].startswith("/api/guangya/qr/image?session_id=")
+    assert "device-secret-code" not in json.dumps(tok)
 
-    # Fetch QR image
     img = client.get(tok["image_url"])
     assert img.status_code == 200
     assert img.headers["content-type"] == "image/png"
+    assert img.content.startswith(b"\x89PNG")
 
-    # Poll confirmation -> saves encrypted cookie & enables Douban auto_download
     poll = client.post(
-        "/api/115/qr/poll",
-        json={"uid": tok["uid"], "time": tok["time"], "sign": tok["sign"], "app": tok["app"], "root": "/Cue影音"},
+        "/api/guangya/qr/poll",
+        json={"session_id": tok["session_id"], "root": "/Cue影音"},
     )
     assert poll.status_code == 200
     body = poll.json()
     assert body["state"] == "confirmed"
     assert body["account"] == "测试影迷"
-    assert "secretcid" not in json.dumps(body)
+    assert "secret-access-token" not in json.dumps(body)
+    assert "secret-refresh-token" not in json.dumps(body)
     assert body["connection"]["has_cookie"] is True
+    assert body["connection"]["kind"] == "guangya"
 
     st = client.get("/api/cue/state").json()
     assert st["setup_done"] is True
-    assert st["mode"] == "115"
-    assert st["has_115"] is True
+    assert st["mode"] == "guangya"
+    assert st["has_guangya"] is True
     assert st["douban"]["auto_download"] is True
-    assert "secretcid" not in json.dumps(st)
+    assert "secret-access-token" not in json.dumps(st)
 
-    # Folder browse & change
-    fl = client.get("/api/115/folders?path=/")
+    fl = client.get("/api/guangya/folders?path=/")
     assert fl.status_code == 200
     assert [f["name"] for f in fl.json()["folders"]] == ["Cue影音", "电影"]
 
-    upd = client.post("/api/115/folder", json={"root": "/电影", "create": True})
+    upd = client.post("/api/guangya/folder", json={"root": "/电影", "create": True})
     assert upd.status_code == 200
     assert upd.json()["config"]["root"] == "/电影"
 
-    # Diagnostics must never leak secret cookie
     diag = client.get("/api/diagnostics")
     assert diag.status_code == 200
     raw_diag = json.dumps(diag.json(), ensure_ascii=False)
-    assert "secretcid" not in raw_diag
-    assert "secretseid" not in raw_diag
+    assert "secret-access-token" not in raw_diag
+    assert "secret-refresh-token" not in raw_diag
     assert diag.json()["app"] == "Cue"
 
 
-def test_p115_direct_adapter_operations():
+
+def test_guangya_direct_adapter_operations():
     created_dirs = []
-    submitted_urls = []
+    created_tasks = []
+    dirs = {"": [], "555": [
+        {"fileName": "Dune.2160p.mkv", "fileId": "f1", "fileSize": 9999999, "resType": 1},
+    ]}
 
     def handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
-        if "ct=ajax&ac=nav" in url:
-            return httpx.Response(
-                200,
-                json={
-                    "state": True,
-                    "data": {
-                        "user_name": "测试用户",
-                        "user_id": 888,
-                        "space_info": {"all_remain": {"size_format": "12.5 TB"}},
-                    },
-                },
-            )
-        if "ct=offline&ac=space" in url:
-            return httpx.Response(200, json={"sign": "offlinesig", "time": 1700001234})
-        if "webapi.115.com/files/add" in url:
-            created_dirs.append(request.content.decode())
-            return httpx.Response(200, json={"state": True, "cid": "555"})
-        if "webapi.115.com/files" in url:
-            cid = request.url.params.get("cid")
-            if cid == "0":
-                return httpx.Response(
-                    200,
-                    json={"state": True, "data": [{"n": "Existing", "cid": "101"}]},
-                )
-            if cid == "555":
-                return httpx.Response(
-                    200,
-                    json={"state": True, "data": [{"n": "Dune.2160p.mkv", "fid": "f1", "s": 9999999}]},
-                )
-            return httpx.Response(200, json={"state": True, "data": []})
-        if "ac=add_task_url" in url:
-            submitted_urls.append(request.content.decode())
-            return httpx.Response(200, json={"state": True})
-        if "ac=task_lists" in url:
-            return httpx.Response(
-                200,
-                json={
-                    "state": True,
-                    "tasks": [
-                        {
-                            "info_hash": "0123456789abcdef0123456789abcdef01234567",
-                            "status": 2,
-                            "percentDone": 100,
-                        }
-                    ],
-                },
-            )
+        if url.endswith("/v1/user/me"):
+            return httpx.Response(200, json={"sub": "888", "nickname": "测试用户"})
+        if "get_assets" in url:
+            return httpx.Response(200, json={"code": 0, "msg": "success", "data": {
+                "totalSpaceSize": 14 * 1024**4, "usedSpaceSize": 1024**4}})
+        body = json.loads(request.content or b"{}")
+        if "get_file_list" in url:
+            rows = dirs.get(body.get("parentId", ""), [])
+            return httpx.Response(200, json={"code": 0, "msg": "success",
+                "data": {"total": len(rows), "list": rows}})
+        if "create_dir" in url:
+            created_dirs.append(body)
+            dirs[body["parentId"]].append(
+                {"fileName": body["dirName"], "fileId": "555", "fileSize": 0, "resType": 2})
+            return httpx.Response(200, json={"code": 0, "msg": "success",
+                "data": {"fileId": "555", "fileName": body["dirName"], "resType": 2}})
+        if "resolve_res" in url:
+            return httpx.Response(200, json={"code": 0, "msg": "success", "data": {
+                "resType": 2, "url": body["url"],
+                "btResInfo": {"infoHash": "0123456789abcdef0123456789abcdef01234567",
+                              "fileName": "Dune.2024.2160p", "subfiles": [
+                                  {"fileName": "Dune.2160p.mkv", "fileIndex": 0, "fileSize": 9999999}]}}})
+        if "create_task" in url:
+            created_tasks.append(body)
+            return httpx.Response(200, json={"code": 0, "msg": "success", "data": {"taskId": "t1"}})
+        if "list_task" in url:
+            return httpx.Response(200, json={"code": 0, "msg": "success", "data": {
+                "total": 1, "cursor": "", "list": [{
+                    "taskId": "t1", "fileName": "Dune.2024.2160p", "status": 2, "progress": 100,
+                    "res": SAMPLE_MAGNET, "fileId": "555"}]}})
         raise AssertionError(f"Unexpected URL: {url}")
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    p = P115Direct({"cookie": "UID=888_A1_1; CID=x; SEID=y", "root": "/Cue影音"}, http=client)
+    p = GuangyaDirect({"access_token": "tok", "root": "/Cue影音"}, http=client)
     info = p.user_info()
     assert info["account"] == "测试用户"
-    assert info["space_remain"] == "12.5 TB"
+    assert info["space_remain"] == "13.0 TB"
 
-    cid = p.prepare("/Cue影音")
-    assert cid == "555"
-    assert created_dirs
+    assert p.prepare("/Cue影音") == "555"
+    assert created_dirs and created_dirs[0]["dirName"] == "Cue影音"
 
     p.submit(SAMPLE_MAGNET, "/Cue影音")
-    assert submitted_urls
+    assert created_tasks[0]["parentId"] == "555"
+    assert created_tasks[0]["fileIndexes"] == [0]
 
     st = p.status("0123456789abcdef0123456789abcdef01234567", "/Cue影音")
     assert st["status"] == "finished"
     assert st["progress"] == 100.0
 
-    files = p.media_files("/Cue影音")
-    assert files == ["/Cue影音/Dune.2160p.mkv"]
+    assert p.media_files("/Cue影音") == ["/Cue影音/Dune.2160p.mkv"]
 
 
 def test_engine_magnet_mode_caches_best_magnet(tmp_path):
@@ -496,14 +487,15 @@ def test_poster_singleflight_and_negative_cache(tmp_path, monkeypatch):
     assert bad_calls == 1
 
 
-def test_diagnostics_masks_p115_personal_account_name(tmp_path):
+
+def test_diagnostics_masks_guangya_personal_account_name(tmp_path):
     app = create_app(tmp_path, worker=False)
     app.state.store.save_connection(
         {
-            "id": "p115-direct",
-            "name": "115 · 13800138000",
-            "kind": "p115",
-            "config": {"cookie": "UID=1_A1_1; CID=x; SEID=y", "account": "13800138000", "uid": "1", "root": "/Cue影音"},
+            "id": "guangya-direct",
+            "name": "光鸭云盘 · 13800138000",
+            "kind": "guangya",
+            "config": {"access_token": "tok", "account": "13800138000", "uid": "1", "root": "/Cue影音"},
             "enabled": True,
         }
     )
@@ -511,4 +503,6 @@ def test_diagnostics_masks_p115_personal_account_name(tmp_path):
     diag = client.get("/api/diagnostics").json()
     raw = json.dumps(diag, ensure_ascii=False)
     assert "13800138000" not in raw
-    assert diag["connections"][0]["name"] == "115 网盘"
+    assert diag["connections"][0]["name"] == "光鸭云盘"
+
+

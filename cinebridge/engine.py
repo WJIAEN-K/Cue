@@ -20,16 +20,16 @@ from .connectors import (
     safe_poster_url,
 )
 from .core import is_safe_user_error, normalize_magnet
-from .p115 import P115AuthError, P115Direct
+from .guangya import GuangyaAuthError, GuangyaDirect
 
-DRIVE_KINDS = ("p115", "cd2")
+DRIVE_KINDS = ("guangya", "cd2")
 DEFAULT_PUBLIC_GATEWAY = "https://cue-api.nyork.cn"
 BUILTIN_SOURCE_ID = "builtin-gateway"
 
 
-def _default_downloader(connection):
-    if connection["kind"] == "p115":
-        return P115Direct(connection["config"])
+def _default_downloader(connection, on_config_update=None):
+    if connection["kind"] == "guangya":
+        return GuangyaDirect(connection["config"], on_config_update=on_config_update)
     return CD2(connection["config"])
 
 
@@ -38,7 +38,7 @@ class Engine:
 
     def __init__(self, store, downloader_factory=None, default_gateway: str = ""):
         self.store = store
-        self.downloader_factory = downloader_factory or _default_downloader
+        self.downloader_factory = downloader_factory or self._make_downloader
         self.default_gateway = (default_gateway or "").strip()
         self.lock = threading.RLock()
         self._tick_lock = threading.Lock()
@@ -52,6 +52,13 @@ class Engine:
         self.wake_event = threading.Event()
         self.last_tick = 0
         self.worker_error = ""
+
+    def _make_downloader(self, connection):
+        cid = connection.get("id", "")
+        return _default_downloader(
+            connection,
+            on_config_update=lambda updates: self.store.update_connection_config(cid, updates),
+        )
 
     def wake(self):
         self.wake_event.set()
@@ -194,13 +201,13 @@ class Engine:
         if not downloader_id:
             choices = [c for c in self.store.connections() if c["kind"] in DRIVE_KINDS and c["enabled"]]
             if choices:
-                # Prefer native p115 over cd2 if both exist
-                p115s = [c for c in choices if c["kind"] == "p115"]
-                downloader_id = (p115s[0] if p115s else choices[0])["id"]
+                # Prefer native guangya over cd2 if both exist
+                guangyas = [c for c in choices if c["kind"] == "guangya"]
+                downloader_id = (guangyas[0] if guangyas else choices[0])["id"]
         item = self.store.resource(rid)
         c = self.store.connection(downloader_id, private=True)
         if not item or not c or c["kind"] not in DRIVE_KINDS or not c["enabled"]:
-            raise ValueError("请选择有效资源和已启用的 115 连接")
+            raise ValueError("请选择有效资源和已启用的光鸭云盘连接")
         return self.store.enqueue(item["title"], self.resolve(rid), c["id"], c["config"].get("root", "/Cue影音"))
 
     def tick(self):
@@ -235,14 +242,14 @@ class Engine:
                 remote = self.downloader_factory(connection)
                 remote.prepare(task["folder"])
             except Exception as exc:
-                if isinstance(exc, P115AuthError):
+                if isinstance(exc, GuangyaAuthError):
                     self._report_auth_expired(str(exc))
                 if is_safe_user_error(exc):
                     msg = str(exc)
                 else:
                     msg = (
-                        "准备 115 目录失败，请检查扫码登录态与目录权限"
-                        if connection and connection.get("kind") == "p115"
+                        "准备光鸭云盘目录失败，请检查扫码登录态与目录权限"
+                        if connection and connection.get("kind") == "guangya"
                         else "准备目录失败；请检查 CD2 连接和目录权限"
                     )
                 with self.lock:
@@ -255,14 +262,14 @@ class Engine:
                             task["id"], status="submitted", message="已提交到离线队列，等待远端下载"
                         )
                 except Exception as exc:
-                    if isinstance(exc, P115AuthError):
+                    if isinstance(exc, GuangyaAuthError):
                         self._report_auth_expired(str(exc))
                     if is_safe_user_error(exc):
                         with self.lock:
                             self.store.update_task(
                                 task["id"],
                                 status="failed",
-                                message=str(exc).strip() or "115 离线添加失败，请检查配额或登录状态",
+                                message=str(exc).strip() or "光鸭离线添加失败，请检查配额或登录状态",
                             )
                     else:
                         with self.lock:
@@ -308,7 +315,7 @@ class Engine:
                         if files:
                             self._verify_retries.pop(task["id"], None)
                             done_msg = (
-                                "115 离线已完成（命中既有离线目录媒体文件）"
+                                "光鸭离线已完成（命中既有离线目录媒体文件）"
                                 if fallback_from_existing
                                 else "远端下载完成，媒体文件已验证"
                             )
@@ -338,13 +345,13 @@ class Engine:
                     elif status["status"] == "error":
                         self._verify_retries.pop(task["id"], None)
                         err_msg = (
-                            "115 离线下载失败，可稍后重试"
-                            if connection.get("kind") == "p115"
+                            "光鸭离线下载失败，可稍后重试"
+                            if connection.get("kind") == "guangya"
                             else "远端下载失败，请先处理 CD2 中的失败任务再重试"
                         )
                         self._safe_update_polled_task(task["id"], status="failed", message=err_msg)
-                except P115AuthError as exc:
-                    msg = str(exc) or "115 登录态已过期，请重新扫码绑定"
+                except GuangyaAuthError as exc:
+                    msg = str(exc) or "光鸭云盘登录态已过期，请重新扫码绑定"
                     self._report_auth_expired(msg)
                     self._safe_update_polled_task(task["id"], message=msg)
                 except Exception as exc:
@@ -649,7 +656,10 @@ class Engine:
     def _search_waiting_inner(self):
         drive_conns = [c for c in self.store.connections() if c["kind"] in DRIVE_KINDS and c["enabled"]]
         drive_ids = {c["id"] for c in drive_conns}
-        mode = self.store.get_setting("mode", "") or ("115" if drive_conns else "magnet")
+        mode = self.store.get_setting("mode", "")
+        if mode == "115":  # legacy setting from the 115 build
+            mode = "guangya"
+        mode = mode or ("guangya" if drive_conns else "magnet")
         magnet_mode = mode == "magnet"
         for item in self.store.watchlist():
             if self.stop_event.is_set():

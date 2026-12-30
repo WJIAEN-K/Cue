@@ -14,7 +14,7 @@
   - 想改「豆瓣多用户 Follow」或「历史高分电影自动归档」：从 `Engine` 的同步循环与 `DoubanSource` 切入。
 - `cinebridge/connectors.py`：片单源与检索源协议层（`DoubanSource`、`GatewaySource`、`AlistSource`、`JsonSource` 以及画质打分优选函数 `choose_candidate`）。
   - 想自定义画质优先级（例如优先 `1080P` 小体积、或强制要求带 `中文字幕` / `杜比视界`）：直接调整 `choose_candidate`。
-- `cinebridge/p115.py` / `cinebridge/cd2.py`：下载器实现层。
+- `cinebridge/guangya.py` / `cinebridge/cd2.py`：下载器实现层。
   - 想接入 `qBittorrent`、`Transmission`、`Aria2`、`PikPak` 或 `夸克/阿里云盘`：实现同构的 `add_magnet(magnet, save_path)` 接口，并在 `engine.py` 的 `DRIVE_KINDS` 与 `_default_downloader` 注册即可。
 - `cinebridge/app.py`：FastAPI 本地 HTTP 接口与鉴权中间件（含 `/api/shortcut/*` 手机侧键识屏接口与脱敏诊断导出）。
 - `cinebridge/static/`：120Hz 弹簧物理 3D Cover Flow 海报舞台、搜索抽屉与设置弹窗前端实现。
