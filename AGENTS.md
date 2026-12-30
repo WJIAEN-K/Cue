@@ -12,10 +12,10 @@
 
 - `cinebridge/engine.py`：核心调度引擎（检索缓存、豆瓣基线与增量同步、自动优选 4K 候选源、后台定时轮询线程）。
   - 想改「豆瓣多用户 Follow」或「历史高分电影自动归档」：从 `Engine` 的同步循环与 `DoubanSource` 切入。
-- `cinebridge/connectors.py`：片单源与检索源协议层（`DoubanSource`、`GatewaySource`、`AlistSource`、`JsonSource` 以及画质打分优选函数 `choose_candidate`）。
+- `cinebridge/connectors.py`：片单源与检索源协议层（`DoubanSource`、`GatewaySource`、`PanSouSource`、`JsonSource` 以及画质打分优选函数 `choose_candidate`）。
   - 想自定义画质优先级（例如优先 `1080P` 小体积、或强制要求带 `中文字幕` / `杜比视界`）：直接调整 `choose_candidate`。
-- `cinebridge/guangya.py` / `cinebridge/cd2.py`：下载器实现层。
-  - 想接入 `qBittorrent`、`Transmission`、`Aria2`、`PikPak` 或 `夸克/阿里云盘`：实现同构的 `add_magnet(magnet, save_path)` 接口，并在 `engine.py` 的 `DRIVE_KINDS` 与 `_default_downloader` 注册即可。
+- `cinebridge/guangya.py` / `cinebridge/quark.py`：光鸭直接转存与夸克中转。新增分享类型时，同步更新 `core.py` 中的 `share_fields`、检索源、任务调度和凭据脱敏测试。
+- `cinebridge/cd2.py`：CloudDrive2 目录浏览。
 - `cinebridge/app.py`：FastAPI 本地 HTTP 接口与鉴权中间件（含 `/api/shortcut/*` 手机侧键识屏接口与脱敏诊断导出）。
 - `cinebridge/static/`：120Hz 弹簧物理 3D Cover Flow 海报舞台、搜索抽屉与设置弹窗前端实现。
 - `scripts/`：macOS / Linux (`install.sh`, `Cue-Mac.command`) 与 Windows (`install.ps1`, `Cue-Windows.bat`) 免环境一键启动脚本。

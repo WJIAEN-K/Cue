@@ -68,3 +68,23 @@ def test_scan_library():
 def test_ai_pick_unconfigured():
     assert ai_pick("", "", "", "ctx", [{"name": "x"}]) is None
     assert ai_pick("https://example.com/v1", "k", "m", "ctx", []) is None
+
+
+def test_automatic_selection_only_receives_shares(tmp_path, monkeypatch):
+    from cinebridge.core import Store, share_fields
+    from cinebridge.engine import Engine
+
+    engine = Engine(Store(tmp_path))
+    monkeypatch.setattr(engine, "ai_config", lambda: ("https://example.invalid", "", "test"))
+    received = []
+
+    def pick(base, key, model, context, pool):
+        received.extend(pool)
+        return pool[0]
+
+    monkeypatch.setattr("cinebridge.ai_pick.ai_pick", pick)
+    legacy = {"title": "Film", "format": "magnet", "name": "Film.2160p.中字"}
+    share = {"title": "Film", "name": "Film.1080p.中字", **share_fields("https://pan.quark.cn/s/abc")}
+    assert engine.pick_candidate("Film", None, [legacy]) is None
+    assert engine.pick_candidate("Film", None, [legacy, share]) == share
+    assert received == [share]

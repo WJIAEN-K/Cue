@@ -15,8 +15,8 @@ from cinebridge.core import Store, clean_folder_title
 from cinebridge.engine import BUILTIN_SOURCE_ID, DEFAULT_PUBLIC_GATEWAY, Engine
 from cinebridge.guangya import GuangyaDirect
 
-MAG_A = "magnet:?xt=urn:btih:" + "a1" * 20
-MAG_B = "magnet:?xt=urn:btih:" + "b2" * 20
+SHARE_A = "https://www.guangyapan.com/s/a1a1a1a1"
+SHARE_B = "https://www.guangyapan.com/s/b2b2b2b2"
 
 
 def test_choose_candidate_real_world_releases_and_anti_mismatch():
@@ -209,15 +209,10 @@ def test_builtin_public_gateway_zero_config_and_preserve_value_error(tmp_path, m
                     "year": 2024,
                     "resolution": 2160,
                     "size": 20_000_000_000,
-                    "torrent_bytes": 100,
-                    "format": "torrent",
-                    "ref": "pub-ref-1",
+                    "share_url": SHARE_A,
                 }
             ]
 
-        def resolve(self, item):
-            assert item["ref"] == "pub-ref-1"
-            return MAG_A
 
     monkeypatch.setattr(app.state.engine, "source", lambda conn: MockPublicGateway(conn["config"]))
     client = TestClient(app)
@@ -226,15 +221,12 @@ def test_builtin_public_gateway_zero_config_and_preserve_value_error(tmp_path, m
     assert st["has_source"] is True
     assert st["sources"] == []
 
-    # 零配置直接搜出并解析磁力与 info_hash
     sr = client.get("/api/search", params={"q": "沙丘2"}).json()
     assert len(sr["items"]) == 1
     item = sr["items"][0]
     assert item["source_id"] == BUILTIN_SOURCE_ID
 
-    rr = client.post(f"/api/resources/{item['id']}/resolve").json()
-    assert rr["magnet"] == MAG_A
-    assert rr["info_hash"] == "a1" * 20
+    assert item["share_url"] == SHARE_A
 
     # ValueError 中文提示原样保留，绝不吞成网络错误
     err_sr = client.get("/api/search", params={"q": "限流测试"}).json()
@@ -282,11 +274,11 @@ def test_guangya_lifecycle_reenqueue_delete_unbind_and_deep_bdmv(tmp_path, monke
             prepare_calls.append(root)
             return "1"
 
-        def submit(self, magnet, folder):
-            if magnet == MAG_B:
+        def submit_share(self, share_url, folder):
+            if share_url == SHARE_B:
                 raise ValueError("光鸭离线添加失败：本月离线配额已用完")
 
-        def status(self, info_hash, folder=""):
+        def status(self, folder=""):
             return {"status": "downloading", "progress": 10}
 
         def media_files(self, folder):
@@ -309,10 +301,10 @@ def test_guangya_lifecycle_reenqueue_delete_unbind_and_deep_bdmv(tmp_path, monke
 
     # 2) cancelled 任务再次存光鸭 自动重新激活为 queued（解除永久死锁）
     res_a = store.cache_resource(
-        {"title": "2200.沙丘2.2024.2160p", "name": "2200.沙丘2.2024.2160p", "magnet": MAG_A, "size": 1, "format": "magnet"},
+        {"title": "2200.沙丘2.2024.2160p", "name": "2200.沙丘2.2024.2160p", "share_url": SHARE_A, "size": 1, "format": "share"},
         "import",
     )
-    assert res_a["info_hash"] == "a1" * 20
+    assert res_a["share_url"] == SHARE_A
     t1 = client.post("/api/tasks", json={"resource_id": res_a["id"]}).json()
     assert t1["status"] == "queued"
     assert t1["folder"] == "/Mediary Scout/Movies/沙丘2 (2024)"
@@ -325,7 +317,7 @@ def test_guangya_lifecycle_reenqueue_delete_unbind_and_deep_bdmv(tmp_path, monke
 
     # 3) _tick 单轮批量处理全部 queued 任务，且明确 ValueError 直标 failed 保留真实原因
     res_b = store.cache_resource(
-        {"title": "Quota Film", "name": "Quota.Film.2160p", "magnet": MAG_B, "size": 1, "format": "magnet"},
+        {"title": "Quota Film", "name": "Quota.Film.2160p", "share_url": SHARE_B, "size": 1, "format": "share"},
         "import",
     )
     t2 = client.post("/api/tasks", json={"resource_id": res_b["id"]}).json()
@@ -344,7 +336,7 @@ def test_guangya_lifecycle_reenqueue_delete_unbind_and_deep_bdmv(tmp_path, monke
     unbind_res = client.delete("/api/cue/guangya")
     assert unbind_res.status_code == 200
     assert unbind_res.json()["has_guangya"] is False
-    assert unbind_res.json()["mode"] == "magnet"
+    assert unbind_res.json()["mode"] == "unbound"
 
     # 6) GuangyaDirect 目录翻页与 BDMV 深层原盘 (depth <= 5) 媒体文件发现
     tree = {

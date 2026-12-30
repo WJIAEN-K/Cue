@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -32,15 +30,12 @@ from cinebridge.core import (
     Store,
     clean_folder_title,
     is_trusted_proxy_ip,
-    magnet_hash,
     normalize_cloud_path,
-    normalize_magnet,
 )
 from cinebridge.engine import Engine
 from cinebridge.guangya import GuangyaDirect
 
-MAG_HEX_A = "a1" * 20
-MAG_A = f"magnet:?xt=urn:btih:{MAG_HEX_A}"
+SHARE_A = "https://www.guangyapan.com/s/test"
 
 
 def test_healthz_signature_and_lan_url_contract(tmp_path, monkeypatch):
@@ -78,7 +73,7 @@ def test_cross_port_same_site_csrf_blocked_and_trusted_proxy_ip_strict(tmp_path)
     # Cross-port request from another local web service (Sec-Fetch-Site: same-site) must be blocked
     r_cross_port = client.post(
         "/api/cue/mode",
-        json={"mode": "magnet", "setup_done": True},
+        json={"mode": "guangya", "setup_done": True},
         headers={
             "Host": "127.0.0.1:8766",
             "Origin": "http://127.0.0.1:3000",
@@ -89,7 +84,7 @@ def test_cross_port_same_site_csrf_blocked_and_trusted_proxy_ip_strict(tmp_path)
 
     r_cross_port_no_sfs = client.post(
         "/api/cue/mode",
-        json={"mode": "magnet", "setup_done": True},
+        json={"mode": "guangya", "setup_done": True},
         headers={
             "Host": "192.168.31.10:8766",
             "Origin": "http://192.168.31.10:9091",
@@ -100,7 +95,7 @@ def test_cross_port_same_site_csrf_blocked_and_trusted_proxy_ip_strict(tmp_path)
     # True same-origin request succeeds
     r_same = client.post(
         "/api/cue/mode",
-        json={"mode": "magnet", "setup_done": True},
+        json={"mode": "guangya", "setup_done": True},
         headers={
             "Host": "127.0.0.1:8766",
             "Origin": "http://127.0.0.1:8766",
@@ -116,7 +111,6 @@ def test_demo_viewer_ip_forwarding_in_memory_cache_and_shortcut_cap(tmp_path, mo
 
     def gw_handler(req: httpx.Request) -> httpx.Response:
         seen_viewer_ips.append(req.headers.get("x-cue-viewer-ip", ""))
-        import json
 
         payload = json.loads(req.content)
         if req.url.path == "/v1/search":
@@ -132,13 +126,13 @@ def test_demo_viewer_ip_forwarding_in_memory_cache_and_shortcut_cap(tmp_path, mo
                                 "name": "Dune.Part.Two.2024.2160p.中字",
                                 "year": 2024,
                                 "resolution": 2160,
-                                "ref": "demo-ref-1",
+                                "share_url": SHARE_A,
                             }
                         ]
                     },
                 )
             return httpx.Response(200, json={"items": []})
-        return httpx.Response(200, json={"magnet": MAG_A})
+        raise AssertionError(req.url)
 
     app = create_app(tmp_path, demo_mode=True, use_default_source=True)
     monkeypatch.setattr(
@@ -157,15 +151,10 @@ def test_demo_viewer_ip_forwarding_in_memory_cache_and_shortcut_cap(tmp_path, mo
         headers={"X-Forwarded-For": "8.8.8.8, 198.51.100.42, 172.18.0.2"},
     )
     assert sr.status_code == 200
-    rid = sr.json()["items"][0]["id"]
     assert seen_viewer_ips[-1] == "198.51.100.42"
 
-    rv = client.post(
-        f"/api/resources/{rid}/resolve",
-        headers={"X-Forwarded-For": "203.0.113.77"},
-    )
-    assert rv.status_code == 200
-    assert rv.json()["magnet"] == MAG_A
+    assert sr.json()["items"][0]["share_url"] == SHARE_A
+    client.get("/api/search?q=other", headers={"X-Forwarded-For": "203.0.113.77"})
     assert seen_viewer_ips[-1] == "203.0.113.77"
     assert VIEWER_IP_CTX.get("") == ""
 
@@ -291,12 +280,13 @@ def test_bilingual_single_letter_digit_titles_cjk_boundaries_and_single_episode_
 
     # Airing TV series guard: Douban watchlist auto-chase must NOT lock onto single episode S01E01
     store = Store(tmp_path)
-    store.set_setting("mode", "magnet")
+    store.save_connection({"name": "Drive", "kind": "guangya", "config": {"access_token": "test"}})
     sub = store.save_subscription(
         {
             "name": "追剧",
             "user_id": "tvfan",
             "statuses": ["wish"],
+            "auto_download": True,
             "import_history": True,
             "enabled": True,
         }
@@ -307,9 +297,9 @@ def test_bilingual_single_letter_digit_titles_cjk_boundaries_and_single_episode_
             "name": "幕府将军.Shogun.S01E01.2024.2160p.WEB-DL.mkv",
             "year": 2024,
             "resolution": 2160,
-            "magnet": MAG_A,
+            "share_url": SHARE_A,
             "size": 4_000_000_000,
-            "format": "magnet",
+            "format": "share",
         },
         "import",
     )
@@ -321,16 +311,16 @@ def test_bilingual_single_letter_digit_titles_cjk_boundaries_and_single_episode_
     assert wl["status"] == "waiting"
 
     # Once full season pack arrives, reset last_search and verify it locks onto the full season pack
-    full_pack_mag = "magnet:?xt=urn:btih:" + "b2" * 20
+    full_pack_share = "https://www.guangyapan.com/s/b2b2b2b2"
     store.cache_resource(
         {
             "title": "幕府将军 第一季 全10集",
             "name": "幕府将军.Shogun.S01全10集.2024.2160p.WEB-DL.中字",
             "year": 2024,
             "resolution": 2160,
-            "magnet": full_pack_mag,
+            "share_url": full_pack_share,
             "size": 36_000_000_000,
-            "format": "magnet",
+            "format": "share",
         },
         "import",
     )
@@ -338,29 +328,19 @@ def test_bilingual_single_letter_digit_titles_cjk_boundaries_and_single_episode_
         db.execute("UPDATE watchlist SET last_search=0 WHERE id=?", (wl["id"],))
     engine.search_waiting()
     wl_done = store.watchlist()[0]
-    assert wl_done["status"] == "ready_magnet"
-    assert wl_done["best_magnet"] == full_pack_mag
+    assert wl_done["status"] == "queued"
+    assert store.task(wl_done["task_id"])["share_url"] == full_pack_share
 
 
-def test_base32_magnet_normalization_and_dotted_import_search(tmp_path):
-    raw_bytes = bytes.fromhex("00443214c74254b635cf84653a56d7c675be77df")
-    b32_upper = base64.b32encode(raw_bytes).decode("ascii")
-    b32_mixed = b32_upper[:16].lower() + b32_upper[16:]
-    expected_hex = raw_bytes.hex()
-
-    norm_mag, h = normalize_magnet(f"  MAGNET:?XT=URN:BTIH:{b32_mixed}&dn=Base32Film  \n")
-    assert h == expected_hex
-    assert norm_mag == f"magnet:?xt=urn:btih:{expected_hex}&dn=Base32Film"
-    assert magnet_hash(f"magnet:?xt=urn:btih:{b32_upper}") == expected_hex
-
+def test_dotted_import_search(tmp_path):
     app = create_app(tmp_path, worker=False, use_default_source=False)
     client = TestClient(app)
     imp = client.post(
         "/api/import",
-        json={"title": "A.I. Artificial Intelligence", "magnet": f"magnet:?xt=urn:btih:{b32_mixed}"},
+        json={"title": "A.I. Artificial Intelligence", "share_url": SHARE_A},
     )
     assert imp.status_code == 200
-    assert imp.json()["magnet"] == f"magnet:?xt=urn:btih:{expected_hex}"
+    assert imp.json()["share_url"] == SHARE_A
 
     # Searching by original dotted title "A.I." finds the imported resource
     sr = client.get("/api/search", params={"q": "A.I."}).json()
@@ -385,8 +365,8 @@ def test_shortcut_numeric_titles_no_blind_fallback_binary_guard_and_async_nonblo
             "year": 2015,
             "resolution": 2160,
             "size": 10_000_000_000,
-            "magnet": "magnet:?xt=urn:btih:" + "99" * 20,
-            "format": "magnet",
+            "share_url": "https://www.guangyapan.com/s/99999999",
+            "format": "share",
         },
         "import",
     )
@@ -397,8 +377,8 @@ def test_shortcut_numeric_titles_no_blind_fallback_binary_guard_and_async_nonblo
             "year": 2019,
             "resolution": 2160,
             "size": 22_000_000_000,
-            "magnet": MAG_A,
-            "format": "magnet",
+            "share_url": SHARE_A,
+            "format": "share",
         },
         "import",
     )
@@ -413,7 +393,7 @@ def test_shortcut_numeric_titles_no_blind_fallback_binary_guard_and_async_nonblo
     assert r_1917.status_code == 200
     body_1917 = r_1917.json()
     assert body_1917["ok"] is True
-    assert body_1917["magnet"] == MAG_A
+    assert body_1917["share_url"] == SHARE_A
     assert "尚未连接光鸭云盘" in body_1917["message"]
 
     # 2) Unavailable film with "IMAX" on screen MUST NOT blind-fallback to "IMAX 演示片"
@@ -469,50 +449,23 @@ def test_guangya_unbind_releases_inflight_watchlist_existing_completion_and_corr
     assert normalize_cloud_path(" /Cue影音/4K电影/ ") == "/Cue影音/4K电影"
     assert normalize_cloud_path("///") == "/"
 
-    # 1) GuangyaDirect cursor-paginated task polling + duplicate-task idempotency
-    #    + completion verified through the already-downloaded folder.
-    dirs = {"": [], "777": [
-        {"fileName": "Existing.mkv", "fileId": "f1", "fileSize": 88888, "resType": 1},
-    ]}
-    seq = {"n": 0}
+    class Drive:
+        def prepare(self, folder):
+            pass
 
-    def guangya_handler(req: httpx.Request) -> httpx.Response:
-        url = str(req.url)
-        body = json.loads(req.content or b"{}")
-        if "get_file_list" in url:
-            rows = dirs.get(body.get("parentId", ""), [])
-            return httpx.Response(200, json={"code": 0, "msg": "success",
-                "data": {"total": len(rows), "list": rows}})
-        if "create_dir" in url:
-            seq["n"] += 1
-            fid = f"dir{seq['n']}"
-            dirs.setdefault(body["parentId"], []).append(
-                {"fileName": body["dirName"], "fileId": fid, "fileSize": 0, "resType": 2})
-            dirs.setdefault(fid, [])
-            return httpx.Response(200, json={"code": 0, "msg": "success",
-                "data": {"fileId": fid, "fileName": body["dirName"], "resType": 2}})
-        if "resolve_res" in url:
-            return httpx.Response(200, json={"code": 0, "msg": "success", "data": {
-                "url": body["url"], "btResInfo": {"fileName": "沙丘2", "subfiles": []}}})
-        if "create_task" in url:
-            return httpx.Response(200, json={"code": 1, "msg": "任务已存在", "data": {}})
-        if "list_task" in url:
-            if not body.get("cursor"):
-                others = [{"taskId": str(i), "status": 1, "progress": 10,
-                           "res": f"magnet:?xt=urn:btih:{i:040x}"} for i in range(15)]
-                return httpx.Response(200, json={"code": 0, "msg": "success",
-                    "data": {"total": 16, "cursor": "page2", "list": others}})
-            return httpx.Response(200, json={"code": 0, "msg": "success", "data": {
-                "total": 16, "cursor": "", "list": [{
-                    "taskId": "dup", "status": 2, "progress": 100,
-                    "res": MAG_A, "fileId": "777"}]}})
-        raise AssertionError(f"Unexpected GuangYaPan URL: {url}")
+        def submit_share(self, url, folder):
+            assert url == SHARE_A
 
-    p_http = httpx.Client(transport=httpx.MockTransport(guangya_handler))
+        def status(self, folder):
+            return {"status": "finished"}
+
+        def media_files(self, folder):
+            return [folder + "/Existing.mkv"]
+
     app = create_app(tmp_path, worker=False, use_default_source=False)
     store = app.state.store
     engine = app.state.engine
-    engine.downloader_factory = lambda c: GuangyaDirect(c["config"], http=p_http)
+    engine.downloader_factory = lambda c: Drive()
 
     conn = store.save_connection(
         {
@@ -523,7 +476,7 @@ def test_guangya_unbind_releases_inflight_watchlist_existing_completion_and_corr
         }
     )
     assert conn["config"]["root"] == "/Cue影音"
-    t_dup = store.enqueue("沙丘2", MAG_A, conn["id"], "/Cue影音")
+    t_dup = store.enqueue_share("沙丘2", SHARE_A, "", conn["id"], "/Cue影音")
     engine.tick()
     engine.tick()
     done_task = store.task(t_dup["id"])
@@ -543,7 +496,7 @@ def test_guangya_unbind_releases_inflight_watchlist_existing_completion_and_corr
     )
     engine.ingest(sub["id"], [{"subject_id": "200", "title": "奥本海默", "year": 2023}])
     wl = store.watchlist()[0]
-    t_inflight = store.enqueue("奥本海默", "magnet:?xt=urn:btih:" + "c3" * 20, conn["id"], "/Cue影音")
+    t_inflight = store.enqueue_share("奥本海默", "https://www.guangyapan.com/s/c3c3c3c3", "", conn["id"], "/Cue影音")
     store.update_task(t_inflight["id"], status="downloading")
     with store.write_db() as db:
         db.execute("UPDATE watchlist SET status='queued', task_id=? WHERE id=?", (t_inflight["id"], wl["id"]))
@@ -567,7 +520,7 @@ def test_guangya_unbind_releases_inflight_watchlist_existing_completion_and_corr
     assert client.get("/api/diagnostics").status_code == 200
 
 
-def test_cd2_recursive_prepare_and_cli_missing_file_message(tmp_path):
+def test_cd2_recursive_prepare(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
 
     import grpc
@@ -619,27 +572,6 @@ def test_cd2_recursive_prepare_and_cli_missing_file_message(tmp_path):
     finally:
         server.stop(0).wait()
 
-    # CLI missing local torrent file reports file read error rather than "无法连接本地服务"
-    r_cli = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "cinebridge",
-            "--data",
-            str(tmp_path),
-            "import",
-            "--title",
-            "Missing",
-            "--torrent",
-            str(tmp_path / "no-such-file.torrent"),
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert r_cli.returncode == 1
-    assert "无法读取本地种子文件" in r_cli.stderr
-    assert "无法连接本地服务" not in r_cli.stderr
-
 
 def test_guangya_auth_expiry_html_reporting_and_poster_zero_byte_self_heal(tmp_path, monkeypatch):
     from cinebridge import connectors
@@ -657,7 +589,7 @@ def test_guangya_auth_expiry_html_reporting_and_poster_zero_byte_self_heal(tmp_p
     conn = store.save_connection(
         {"name": "光鸭云盘", "kind": "guangya", "config": {"access_token": "tok", "root": "/Cue影音"}}
     )
-    t = store.enqueue("沙丘2", MAG_A, conn["id"], "/Cue影音")
+    t = store.enqueue_share("沙丘2", SHARE_A, "", conn["id"], "/Cue影音")
     store.update_task(t["id"], status="downloading")
     engine.tick()
     polled = store.task(t["id"])

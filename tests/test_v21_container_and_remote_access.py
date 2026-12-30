@@ -22,7 +22,7 @@ from cinebridge.core import (
     is_usable_lan_host,
 )
 
-MAG_DUNE = "magnet:?xt=urn:btih:" + "d2" * 20
+DUNE_SHARE = "https://www.guangyapan.com/s/d2d2d2d2"
 
 
 def test_is_container_env_and_docker_bridge_ip_filtering(tmp_path, monkeypatch):
@@ -169,16 +169,16 @@ def test_frontend_shortcut_url_prefers_window_origin_and_appends_endpoint(tmp_pa
             "name": "Dune.Part.Two.2024.2160p.中字",
             "year": 2024,
             "resolution": 2160,
-            "magnet": MAG_DUNE,
+            "share_url": DUNE_SHARE,
             "size": 100,
-            "format": "magnet",
+            "format": "share",
         },
         "import",
     )
     client = TestClient(app)
     r_dup = client.post("/api/cue/shortcut/api/cue/shortcut?format=text", json={"query": "沙丘2"})
     assert r_dup.status_code == 200
-    assert MAG_DUNE in r_dup.text
+    assert DUNE_SHARE in r_dup.text
 
 
 def test_lan_and_tailscale_pass_without_password_while_external_is_blocked_403(tmp_path):
@@ -290,9 +290,9 @@ def test_lan_password_setup_external_401_unlock_cookie_rotation_and_shortcut_key
             "name": "Interstellar.2014.2160p.UHD.BluRay.x265.中字",
             "year": 2014,
             "resolution": 2160,
-            "magnet": MAG_DUNE,
+            "share_url": DUNE_SHARE,
             "size": 1000,
-            "format": "magnet",
+            "format": "share",
         },
         "import",
     )

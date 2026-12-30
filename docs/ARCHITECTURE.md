@@ -9,8 +9,8 @@ SQLite store + encrypted connections
       |
 Single scheduler / durable task state machine
       |
-Source adapters          Downloader adapter
-AList / JSON / import    GuangYaPan cloudcollection / CD2 gRPC
+Share sources                      Transfer adapters
+PanSou / JSON / gateway / import   Guangya / Quark relay
       |
 Public Douban watchlist -> baseline -> incremental watchlist -> search queue
 ```
@@ -20,7 +20,7 @@ third-party asset requests. CLI calls the same API and does not start a second w
 The backend uses one worker and a POSIX lock for exclusive ownership of a data
 directory. Do not start Uvicorn with multiple workers against one data directory.
 
-Tasks are unique by `(info_hash, downloader_id)`. Claiming uses a SQLite immediate
+Tasks are unique by `(share_key, downloader_id)`. Claiming uses a SQLite immediate
 transaction before any side effects. Submission ambiguity is retained rather than
 retried. Remote completion and nonempty media file evidence are stored separately.
 Initial Douban ingestion and baseline flag update share a transaction.
@@ -32,9 +32,10 @@ are local user data; do not include them in public bug reports without review.
 
 ## Extensions
 
-Source adapter contract: `search(query) -> list[resource]`, `resolve(resource) -> magnet`.
-Download adapter contract: `prepare(folder)`, `submit(magnet,folder)`,
-`status(info_hash,folder)`, `media_files(folder)`, `close()`.
+Source adapters implement `search(query) -> list[resource]` and return validated share URLs.
+Guangya uses `prepare(folder)`, `submit_share(share_url, folder)`, `status(folder)`,
+`media_files(folder)` and `close()`. Quark transfers use temporary local storage and
+`upload_file`. The CD2 connection is available for browsing mounted directories.
 
 Keep private integrations outside the public source repository. Do not load
 arbitrary remote Python code through configuration. New public adapters need

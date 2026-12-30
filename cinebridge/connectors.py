@@ -1,10 +1,8 @@
 """Public protocol adapters. No bundled resource endpoints or user credentials."""
 
-import hashlib
 import ipaddress
 import json
 import os
-import posixpath
 import re
 import socket
 import ssl
@@ -19,10 +17,7 @@ from bs4 import BeautifulSoup
 
 from .core import (
     VIEWER_IP_CTX,
-    normalize_magnet,
-    parse_guangya_share_url,
-    parse_quark_share_url,
-    torrent_magnet,
+    share_fields,
 )
 
 
@@ -322,7 +317,7 @@ def douban_cover(item):
 
 
 def parse_release(name):
-    raw_name = re.sub(r"\.torrent$", "", name or "", flags=re.I)
+    raw_name = name or ""
     work = raw_name
     lead_m = re.match(r"^\s*(\d{3,6})[\s._-]+(?=[A-Za-z\u4e00-\u9fff\[【])", work)
     if lead_m:
@@ -377,102 +372,24 @@ def parse_release(name):
     }
 
 
-class AlistSource:
-    _sessions = {}
-    _session_lock = threading.Lock()
-
-    def __init__(self, config, http=None):
-        self.config = dict(config)
-        self.http = http or pooled_client()
-        identity = json.dumps([config.get(k, "") for k in ("url", "username", "password", "token")])
-        self.session_key = hashlib.sha256(identity.encode()).hexdigest()
-        with self._session_lock:
-            self.token = self._sessions.get(self.session_key, config.get("token", ""))
-
-    @staticmethod
-    def _json(resp, msg="资源源返回了非 JSON 响应，请检查服务地址"):
-        try:
-            obj = resp.json()
-        except json.JSONDecodeError:
-            raise ValueError(msg) from None
-        if not isinstance(obj, dict):
-            raise ValueError(msg)
-        return obj
-
-    def api(self, path, body):
-        def request():
-            return self.http.post(
-                self.config["url"].rstrip("/") + path, json=body, headers={"Authorization": self.token}
-            )
-
-        r = request()
-        expired = r.status_code == 401 or (r.is_success and self._json(r).get("code") == 401)
-        if expired and self.config.get("username") and "password" in self.config:
-            login = self.http.post(
-                self.config["url"].rstrip("/") + "/api/auth/login",
-                json={k: self.config[k] for k in ("username", "password")},
-            )
-            login.raise_for_status()
-            obj = self._json(login, "搜索服务登录响应异常，请检查服务地址")
-            token = (obj.get("data") or {}).get("token")
-            if obj.get("code") != 200 or not token:
-                raise ValueError("搜索服务登录已失效，请检查账号配置")
-            self.token = token
-            with self._session_lock:
-                if len(self._sessions) > 64:
-                    self._sessions.clear()
-                self._sessions[self.session_key] = token
-            r = request()
-        r.raise_for_status()
-        obj = self._json(r)
-        if obj.get("code") != 200:
-            raise ValueError("资源源请求失败，请检查令牌、权限和索引状态")
-        return obj.get("data") or {}
-
-    def search(self, query):
-        result, fetched = [], 0
-        for page in range(1, 51):
-            data = self.api(
-                "/api/fs/search",
-                {
-                    "parent": self.config.get("root", "/"),
-                    "keywords": query,
-                    "scope": 2,
-                    "page": page,
-                    "per_page": 100,
-                    "password": "",
-                },
-            )
-            items = data.get("content") or []
-            for item in items:
-                if item.get("is_dir") or not item.get("name", "").lower().endswith(".torrent"):
-                    continue
-                path = posixpath.join(item.get("parent", "/"), item["name"])
-                result.append(
-                    dict(
-                        parse_release(item["name"]),
-                        path=path,
-                        size=0,
-                        torrent_bytes=item.get("size", 0),
-                        format="torrent",
-                    )
-                )
-            fetched += len(items)
-            if fetched >= data.get("total", fetched) or not items:
-                return result
-        raise ValueError("搜索结果超过 5000 条，请缩小关键词")
-
-    def resolve(self, resource):
-        path = resource["path"]
-        prefix = self.config.get("strip_prefix", "").rstrip("/")
-        if prefix and path.startswith(prefix + "/"):
-            path = path[len(prefix) :]
-        data = self.api("/api/fs/get", {"path": path, "password": ""})
-        url = data.get("raw_url", "")
-        if urlsplit(url).scheme not in ("https", "http"):
-            raise ValueError("资源源未返回可下载的种子")
-        # Never forward the source API token to a download host.
-        return torrent_magnet(limited_get(self.http, url))
+def _share_item(item):
+    title = str(item.get("title") or item.get("name") or "")[:200]
+    if not title:
+        return None
+    try:
+        fields = share_fields(item.get("share_url") or item.get("url"), item.get("share_password") or item.get("password"))
+    except ValueError:
+        return None
+    name = str(item.get("name") or title)[:500]
+    parsed = parse_release(name)
+    return {
+        **fields,
+        "title": title,
+        "name": name,
+        "year": _safe_opt_int(item.get("year")) or parsed["year"],
+        "resolution": _safe_int(item.get("resolution"), 0) or parsed["resolution"],
+        "size": _safe_int(item.get("size"), 0),
+    }
 
 
 class JsonSource:
@@ -495,30 +412,13 @@ class JsonSource:
                 continue
             if query.casefold() not in str(item.get("title", "")).casefold():
                 continue
-            try:
-                norm_mag, _ = normalize_magnet(item.get("magnet", ""))
-            except ValueError:
-                continue
-            result.append(
-                {
-                    "title": str(item["title"])[:200],
-                    "name": str(item.get("name", item["title"]))[:500],
-                    "year": _safe_opt_int(item.get("year")),
-                    "resolution": _safe_int(item.get("resolution"), 0),
-                    "size": _safe_int(item.get("size"), 0),
-                    "magnet": norm_mag,
-                    "format": "magnet",
-                }
-            )
+            if entry := _share_item(item):
+                result.append(entry)
         return result
-
-    def resolve(self, resource):
-        norm_mag, _ = normalize_magnet(resource["magnet"])
-        return norm_mag
 
 
 class GatewaySource:
-    """Client for the public search/resolve protocol; no upstream configuration."""
+    """Client for the share search protocol; no upstream configuration."""
 
     def __init__(self, config, http=None):
         self.config = config
@@ -634,47 +534,12 @@ class GatewaySource:
         items = data.get("items") if isinstance(data, dict) else None
         if not isinstance(items, list) or len(items) > 5000:
             raise ValueError("网关资源列表格式错误")
-        result = []
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            if not isinstance(item.get("ref"), str) or not 1 <= len(item["ref"]) <= 8192:
-                raise ValueError("网关资源标识无效")
-            title_str = str(item.get("title") or item.get("name") or "")[:200]
-            if not title_str:
-                continue
-            entry = {
-                "title": title_str,
-                "name": str(item.get("name", title_str))[:500],
-                "year": _safe_opt_int(item.get("year")),
-                "resolution": _safe_int(item.get("resolution"), 0),
-                "size": _safe_int(item.get("size"), 0),
-                "torrent_bytes": _safe_int(item.get("torrent_bytes"), 0),
-                "format": "torrent",
-                "ref": item["ref"],
-            }
-            raw_mag = item.get("magnet")
-            if isinstance(raw_mag, str) and raw_mag.strip()[:8].lower() == "magnet:?":
-                try:
-                    norm_mag, _ = normalize_magnet(raw_mag)
-                    entry["magnet"] = norm_mag
-                except ValueError:
-                    pass
-            result.append(entry)
-        return result
-
-    def resolve(self, resource):
-        value = self.api("/v1/resolve", {"ref": resource["ref"]}).get("magnet", "")
-        norm_mag, _ = normalize_magnet(value)
-        return norm_mag
-
+        return [entry for item in items if isinstance(item, dict) and (entry := _share_item(item))]
 
 
 class PanSouSource:
     """PanSou (fish2018/pansou) search source: aggregates Telegram-channel
-    cloud-drive shares. Only magnets and GuangYaPan shares are kept — those
-    are what Cue's downloaders can actually ingest (magnet offline-add /
-    share transfer). Other brands' shares are dropped at search time.
+    cloud-drive shares. Keep only Guangya and Quark links.
 
     PanSou answers asynchronously: the first call returns cached results and
     plugin results land on later calls, so poll until the link count stops
@@ -742,48 +607,12 @@ class PanSouSource:
                 url = str(link.get("url") or "").strip()
                 if not url or url in seen:
                     continue
-                name = title or url
-                if url.lower().startswith("magnet:?"):
-                    try:
-                        norm_mag, _ = normalize_magnet(url)
-                    except ValueError:
-                        continue
-                    seen.add(url)
-                    items.append(
-                        dict(
-                            parse_release(name),
-                            name=name[:500],
-                            size=0,
-                            magnet=norm_mag,
-                            format="magnet",
-                        )
-                    )
-                elif parse_guangya_share_url(url):
-                    seen.add(url)
-                    items.append(
-                        dict(
-                            parse_release(name),
-                            name=name[:500],
-                            size=0,
-                            share_url=url,
-                            share_password=str(link.get("password") or ""),
-                            share_brand="guangya",
-                            format="share",
-                        )
-                    )
-                elif parse_quark_share_url(url):
-                    seen.add(url)
-                    items.append(
-                        dict(
-                            parse_release(name),
-                            name=name[:500],
-                            size=0,
-                            share_url=url,
-                            share_password=str(link.get("password") or ""),
-                            share_brand="quark",
-                            format="share",
-                        )
-                    )
+                try:
+                    fields = share_fields(url, link.get("password"))
+                except ValueError:
+                    continue
+                seen.add(url)
+                items.append(dict(parse_release(title or "未命名影片"), size=0, **fields))
         return items
 
     def search(self, query):
@@ -808,13 +637,6 @@ class PanSouSource:
         if not items and last_exc is not None:
             raise last_exc
         return items[:500]
-
-    def resolve(self, resource):
-        if resource.get("format") == "share":
-            return resource["share_url"]
-        norm_mag, _ = normalize_magnet(resource["magnet"])
-        return norm_mag
-
 
 def normalize(text):
     return re.sub(r"[^\w]|_", "", unicodedata.normalize("NFKC", text or "").casefold())
@@ -1108,7 +930,7 @@ def _candidate_title_variants(raw_text: str, target_norm: str) -> list[str]:
     s = unicodedata.normalize("NFKC", str(raw_text or "")).strip()
     if not s:
         return []
-    s = re.sub(r"\.(?:torrent|mkv|mp4|avi|iso|ts|m2ts)$", "", s, flags=re.I)
+    s = re.sub(r"\.(?:mkv|mp4|avi|iso|ts|m2ts)$", "", s, flags=re.I)
     # 剥离前导论坛帖号（如 2200.沙丘2 / 0835.第九区4k），但保护本身以该数字开头的片名（如 1917 / 2046）
     lead_m = re.match(r"^\s*(\d{3,6})[\s._-]+(?=[A-Za-z\u4e00-\u9fff\[【])", s)
     if lead_m and not target_norm.startswith(lead_m.group(1)):
@@ -1252,14 +1074,8 @@ def choose_candidate(title, year, candidates, allow_single_episode: bool = True)
         sz = _extract_size_bytes(r)
         # 单文件 4K 倾向合理高码率体积（4GB~65GB 优先于超大或未知 0 字节）
         reasonable_size = 1 if (4 * 1024**3 <= sz <= 65 * 1024**3) else (0 if sz > 0 else -1)
-        # Source preference at equal quality: Guangya share (instant
-        # transfer) > magnet (offline) > Quark share (cross-drive relay).
-        if r.get("format") == "share" and r.get("share_brand") != "quark":
-            source_rank = 2
-        elif r.get("format") == "share":
-            source_rank = 0
-        else:
-            source_rank = 1
+        # Prefer direct transfers over cross-drive relay at equal quality.
+        source_rank = int(r.get("share_brand") == "guangya")
         return (not_raw_disc, not_single_ep, tier, exact_year, source_rank, reasonable_size, sz)
 
     return max(eligible, key=rank_key)

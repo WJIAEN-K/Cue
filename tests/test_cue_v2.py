@@ -1,4 +1,4 @@
-"""Cue 2.0 consumer-first tests: 2-step setup, native GuangYaPan QR & direct API, magnet mode, diagnostics."""
+"""Cue 2.0 consumer-first tests: 2-step setup, native GuangYaPan QR & direct API, diagnostics."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from cinebridge.core import Store
 from cinebridge.engine import Engine
 from cinebridge.guangya import GuangyaDirect
 
-SAMPLE_MAGNET = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Dune.2024.2160p"
+SAMPLE_SHARE = "https://www.guangyapan.com/s/test"
 
 
 def test_extract_douban_user_id():
@@ -26,7 +26,7 @@ def test_extract_douban_user_id():
         extract_douban_user_id("https://example.com/not-douban")
 
 
-def test_cue_first_run_and_magnet_mode(tmp_path):
+def test_cue_first_run_unbound(tmp_path):
     client = TestClient(create_app(tmp_path, worker=False))
     r = client.get("/api/cue/state")
     assert r.status_code == 200
@@ -34,13 +34,8 @@ def test_cue_first_run_and_magnet_mode(tmp_path):
     assert st["setup_done"] is False
     assert st["has_guangya"] is False
 
-    # Switch to magnet-only mode (no NAS, no GuangYaPan)
-    r2 = client.post("/api/cue/mode", json={"mode": "magnet", "setup_done": True})
-    assert r2.status_code == 200
-    st2 = r2.json()
-    assert st2["setup_done"] is True
-    assert st2["mode"] == "magnet"
-    assert st2["has_guangya"] is False
+    assert st["mode"] == "unbound"
+    assert client.post("/api/cue/mode", json={"mode": "unsupported"}).status_code == 422
 
 
 def test_cue_douban_url_bind_and_unbind(tmp_path, monkeypatch):
@@ -173,7 +168,6 @@ def test_cue_guangya_qr_flow_and_redaction(tmp_path, monkeypatch):
 
 def test_guangya_direct_adapter_operations():
     created_dirs = []
-    created_tasks = []
     dirs = {"": [], "555": [
         {"fileName": "Dune.2160p.mkv", "fileId": "f1", "fileSize": 9999999, "resType": 1},
     ]}
@@ -196,20 +190,6 @@ def test_guangya_direct_adapter_operations():
                 {"fileName": body["dirName"], "fileId": "555", "fileSize": 0, "resType": 2})
             return httpx.Response(200, json={"code": 0, "msg": "success",
                 "data": {"fileId": "555", "fileName": body["dirName"], "resType": 2}})
-        if "resolve_res" in url:
-            return httpx.Response(200, json={"code": 0, "msg": "success", "data": {
-                "resType": 2, "url": body["url"],
-                "btResInfo": {"infoHash": "0123456789abcdef0123456789abcdef01234567",
-                              "fileName": "Dune.2024.2160p", "subfiles": [
-                                  {"fileName": "Dune.2160p.mkv", "fileIndex": 0, "fileSize": 9999999}]}}})
-        if "create_task" in url:
-            created_tasks.append(body)
-            return httpx.Response(200, json={"code": 0, "msg": "success", "data": {"taskId": "t1"}})
-        if "list_task" in url:
-            return httpx.Response(200, json={"code": 0, "msg": "success", "data": {
-                "total": 1, "cursor": "", "list": [{
-                    "taskId": "t1", "fileName": "Dune.2024.2160p", "status": 2, "progress": 100,
-                    "res": SAMPLE_MAGNET, "fileId": "555"}]}})
         raise AssertionError(f"Unexpected URL: {url}")
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
@@ -221,51 +201,11 @@ def test_guangya_direct_adapter_operations():
     assert p.prepare("/Cue影音") == "555"
     assert created_dirs and created_dirs[0]["dirName"] == "Cue影音"
 
-    p.submit(SAMPLE_MAGNET, "/Cue影音")
-    assert created_tasks[0]["parentId"] == "555"
-    assert created_tasks[0]["fileIndexes"] == [0]
-
-    st = p.status("0123456789abcdef0123456789abcdef01234567", "/Cue影音")
+    st = p.status("/Cue影音")
     assert st["status"] == "finished"
     assert st["progress"] == 100.0
 
     assert p.media_files("/Cue影音") == ["/Cue影音/Dune.2160p.mkv"]
-
-
-def test_engine_magnet_mode_caches_best_magnet(tmp_path):
-    store = Store(tmp_path)
-    store.set_setting("mode", "magnet")
-    sub = store.save_subscription(
-        {
-            "name": "豆瓣想看",
-            "user_id": "12345",
-            "statuses": ["wish"],
-            "auto_download": False,
-            "import_history": True,
-            "enabled": True,
-        }
-    )
-    store.cache_resource(
-        {
-            "title": "Dune",
-            "name": "Dune.2024.2160p.WEB-DL.中字.mkv",
-            "year": 2024,
-            "resolution": 2160,
-            "magnet": SAMPLE_MAGNET,
-            "size": 10_000_000_000,
-            "format": "magnet",
-        },
-        "import",
-    )
-    engine = Engine(store)
-    engine.ingest(sub["id"], [{"subject_id": "3541415", "title": "Dune", "year": 2024}])
-    engine.search_waiting()
-
-    wl = store.watchlist()
-    assert len(wl) == 1
-    assert wl[0]["status"] == "ready_magnet"
-    assert wl[0]["best_magnet"] == SAMPLE_MAGNET
-    assert wl[0]["best_resolution"] == 2160
 
 
 def test_env_source_bootstrap(tmp_path, monkeypatch):
@@ -309,12 +249,12 @@ def test_batch_cache_ttl_cleanup_and_preserve_imports(tmp_path):
 
     store = Store(tmp_path)
     imp = store.cache_resource(
-        {"title": "My Import", "name": "My.Import.2160p", "magnet": SAMPLE_MAGNET, "size": 1, "format": "magnet"},
+        {"title": "My Import", "name": "My.Import.2160p", "share_url": SAMPLE_SHARE, "size": 1, "format": "share"},
         "import",
     )
     batch = store.cache_resources(
         [
-            {"title": f"Film {i}", "name": f"Film.{i}.1080p", "ref": f"ref-{i}", "size": i, "format": "torrent"}
+            {"title": f"Film {i}", "name": f"Film.{i}.1080p", "share_url": f"https://pan.quark.cn/s/test{i}", "size": i}
             for i in range(50)
         ],
         "gw-1",
@@ -332,13 +272,12 @@ def test_batch_cache_ttl_cleanup_and_preserve_imports(tmp_path):
         assert db.execute("SELECT COUNT(*) FROM resources").fetchone()[0] == 1
 
 
-def test_search_memory_cache_and_resolve_magnet_writeback(tmp_path, monkeypatch):
+def test_search_memory_cache_and_share_persistence(tmp_path, monkeypatch):
     store = Store(tmp_path)
     c = store.save_connection(
         {"name": "GW", "kind": "gateway", "config": {"url": "https://gateway.example", "token": "tok"}}
     )
     search_calls = []
-    resolve_calls = []
 
     class FakeGateway:
         def __init__(self, cfg):
@@ -353,15 +292,9 @@ def test_search_memory_cache_and_resolve_magnet_writeback(tmp_path, monkeypatch)
                     "year": 2024,
                     "resolution": 2160,
                     "size": 12345,
-                    "torrent_bytes": 100,
-                    "format": "torrent",
-                    "ref": "ref-dune2",
+                    "share_url": SAMPLE_SHARE,
                 }
             ]
-
-        def resolve(self, item):
-            resolve_calls.append(item["ref"])
-            return SAMPLE_MAGNET
 
     engine = Engine(store)
     monkeypatch.setattr(engine, "source", lambda conn: FakeGateway(conn["config"]))
@@ -373,10 +306,7 @@ def test_search_memory_cache_and_resolve_magnet_writeback(tmp_path, monkeypatch)
     assert search_calls == ["沙丘2"]
 
     rid = r1["items"][0]["id"]
-    assert engine.resolve(rid) == SAMPLE_MAGNET
-    assert engine.resolve(rid) == SAMPLE_MAGNET
-    assert resolve_calls == ["ref-dune2"]
-    assert store.resource(rid)["magnet"] == SAMPLE_MAGNET
+    assert store.resource(rid)["share_url"] == SAMPLE_SHARE
     assert c["id"] == r1["items"][0]["source_id"]
 
 
@@ -388,12 +318,12 @@ def test_engine_tick_slow_network_does_not_block_web_api_lock(tmp_path):
     store = app.state.store
     engine = app.state.engine
     conn = store.save_connection(
-        {"name": "SlowCD2", "kind": "cd2", "config": {"url": "http://127.0.0.1:19798", "root": "/Movies"}}
+        {"name": "Slow", "kind": "guangya", "config": {"access_token": "tok", "root": "/Movies"}}
     )
-    t_running = store.enqueue("Running", SAMPLE_MAGNET, conn["id"], "/Movies")
+    t_running = store.enqueue_share("Running", SAMPLE_SHARE, "", conn["id"], "/Movies")
     store.update_task(t_running["id"], status="downloading")
-    t_queued = store.enqueue(
-        "Queued", "magnet:?xt=urn:btih:" + "ef" * 20, conn["id"], "/Movies"
+    t_queued = store.enqueue_share(
+        "Queued", "https://www.guangyapan.com/s/efefefef", "", conn["id"], "/Movies"
     )
     # Prevent claim() from claiming t_queued by temporarily disabling before claim or keeping t_queued separate:
     # Actually let's test cancelling a second queued task while status() is blocked!
@@ -404,10 +334,10 @@ def test_engine_tick_slow_network_does_not_block_web_api_lock(tmp_path):
         def prepare(self, folder):
             pass
 
-        def submit(self, magnet, folder):
+        def submit_share(self, share_url, folder):
             pass
 
-        def status(self, info_hash, folder):
+        def status(self, folder):
             entered.set()
             release.wait(timeout=3)
             return {"status": "downloading", "progress": 25}

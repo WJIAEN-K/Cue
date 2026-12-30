@@ -31,7 +31,7 @@ def ai_pick(base_url: str, api_key: str, model: str, context: str, candidates: l
     lines = []
     for i, c in enumerate(candidates[:30]):
         lines.append(
-            f"{i}. [{c.get('format') or 'magnet'}"
+            f"{i}. [{c.get('format') or 'share'}"
             f"{'/' + c['share_brand'] if c.get('share_brand') else ''}] "
             f"{c.get('name') or c.get('title') or ''}"
         )

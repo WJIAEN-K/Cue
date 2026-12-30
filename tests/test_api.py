@@ -27,14 +27,14 @@ def test_import_search_download_and_secret_redaction(tmp_path):
     conn = c.post(
         "/api/connections",
         json={
-            "name": "CD2",
-            "kind": "cd2",
-            "config": {"url": "http://localhost:19798", "token": "never-return-this", "root": "/115/Movies"},
+            "name": "Guangya",
+            "kind": "guangya",
+            "config": {"access_token": "never-return-this", "root": "/Movies"},
         },
     )
     assert conn.status_code == 200
     assert "never-return-this" not in c.get("/api/connections").text
-    r = c.post("/api/import", json={"title": "Example Film", "magnet": "magnet:?xt=urn:btih:" + "ab" * 20})
+    r = c.post("/api/import", json={"title": "Example Film", "share_url": "https://www.guangyapan.com/s/abababab"})
     assert r.status_code == 200
     results = c.get("/api/search", params={"q": "Example"}).json()["items"]
     assert len(results) == 1
@@ -93,7 +93,7 @@ def test_uncertain_task_requires_explicit_confirmation_to_retry(tmp_path):
     c, token = app(tmp_path)
     c.headers["Authorization"] = "Bearer " + token
     s = c.app.state.store
-    task = s.enqueue("Uncertain", "magnet:?xt=urn:btih:" + "ef" * 20, "test", "/Movies")
+    task = s.enqueue_share("Uncertain", "https://www.guangyapan.com/s/efefefef", "", "test", "/Movies")
     s.update_task(task["id"], status="needs_review")
     route = "/api/tasks/" + task["id"] + "/retry"
     assert c.post(route, json={}).status_code == 400
@@ -150,18 +150,18 @@ def test_subscription_update_and_sync_preserve_baseline(tmp_path, monkeypatch):
     assert c.get("/api/tasks").json() == []
 
 
-def test_download_automatically_uses_only_enabled_115_connection(tmp_path):
+def test_download_automatically_uses_only_enabled_guangya_connection(tmp_path):
     c, _ = app(tmp_path)
     conn = c.post(
         "/api/connections",
         json={
-            "name": "My 115",
-            "kind": "cd2",
-            "config": {"url": "http://localhost:19798", "root": "/115/Movies"},
+            "name": "Guangya",
+            "kind": "guangya",
+            "config": {"access_token": "test", "root": "/Movies"},
         },
     ).json()
     item = c.post(
-        "/api/import", json={"title": "Example", "magnet": "magnet:?xt=urn:btih:" + "cd" * 20}
+        "/api/import", json={"title": "Example", "share_url": "https://www.guangyapan.com/s/cdcdcdcd"}
     ).json()
     r = c.post("/api/tasks", json={"resource_id": item["id"]})
     assert r.status_code == 200
@@ -172,7 +172,7 @@ def test_saved_source_login_is_private_and_preserved_on_edit(tmp_path):
     c, _ = app(tmp_path)
     body = {
         "name": "Source",
-        "kind": "alist",
+        "kind": "json",
         "config": {
             "url": "https://source.example",
             "token": "sensitive-token",
@@ -190,7 +190,7 @@ def test_saved_source_login_is_private_and_preserved_on_edit(tmp_path):
     update = {
         "id": row["id"],
         "name": "Renamed",
-        "kind": "alist",
+        "kind": "json",
         "config": {"url": "https://source.example", "root": "/"},
     }
     assert c.post("/api/connections", json=update).status_code == 200
@@ -205,3 +205,15 @@ def test_health_reports_current_package_version(tmp_path):
     c, _ = app(tmp_path)
     version = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())["project"]["version"]
     assert c.get("/healthz").json()["version"] == version
+
+
+def test_share_only_import_and_removed_endpoints(tmp_path):
+    client, _ = app(tmp_path)
+    for payload in ({"magnet": "magnet:?legacy"}, {"torrent": "legacy"}):
+        assert client.post("/api/import", json={"title": "Film", **payload}).status_code == 422
+    assert client.post("/api/cue/mode", json={"mode": "magnet"}).status_code == 422
+    assert client.post("/api/resources/old/resolve").status_code == 404
+    assert client.get("/api/search?q=Film").json()["items"] == []
+    for url in ("magnet:?legacy", "https://example.org/s/abc", "https://pan.quark.cn/s/x/invalid"):
+        assert client.post("/api/import", json={"title": "Film", "share_url": url}).status_code == 400
+    assert client.get("/api/tasks").json() == []

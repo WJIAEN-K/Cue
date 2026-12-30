@@ -1,19 +1,15 @@
-"""Isolated network acceptance: HTTP catalog -> API -> real gRPC -> verified library."""
+"""Isolated HTTP catalog -> API -> share transfer -> verified library."""
 
 import json
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import grpc
 from fastapi.testclient import TestClient
 
 from cinebridge.app import create_app
-from cinebridge.cd2 import MESSAGES as M
 
 
 def test_catalog_to_library_survives_restart_without_duplicate(tmp_path):
-    hash_ = "cd" * 20
 
     class Catalog(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -23,7 +19,8 @@ def test_catalog_to_library_survives_restart_without_duplicate(tmp_path):
                         {
                             "title": "Independent Test Film",
                             "year": 2026,
-                            "magnet": "magnet:?xt=urn:btih:" + hash_,
+                            "share_url": "https://www.guangyapan.com/s/example",
+                            "name": "Independent Test Film.2026.1080p.中字",
                             "resolution": 1080,
                         }
                     ]
@@ -42,44 +39,25 @@ def test_catalog_to_library_survives_restart_without_duplicate(tmp_path):
     http_thread.start()
     state = {"submitted": 0, "status": 1, "folder": ""}
 
-    def listing(req, context):
-        files = []
-        if req.path == state["folder"] and state["status"] == 2:
-            files = [M["CloudDriveFile"](name="film.mkv", fullPathName=req.path + "/film.mkv", size=100)]
-        yield M["SubFilesReply"](subFiles=files)
+    class Drive:
+        def prepare(self, folder):
+            pass
 
-    def mkdir(req, context):
-        return M["CreateFolderResult"](result=M["FileOperationResult"](success=True))
+        def submit_share(self, url, folder):
+            assert url == "https://www.guangyapan.com/s/example"
+            state["submitted"] += 1
+            state["folder"] = folder
 
-    def submit(req, context):
-        state["submitted"] += 1
-        state["folder"] = req.toFolder
-        return M["FileOperationResult"](success=True)
+        def status(self, folder):
+            assert folder == state["folder"]
+            if state["status"] == 2:
+                return {"status": "finished", "progress": 100}
+            return {"status": "downloading", "progress": 30}
 
-    def status(req, context):
-        return M["OfflineFileListResult"](
-            offlineFiles=[M["OfflineFile"](infoHash=hash_, status=state["status"])]
-        )
+        def media_files(self, folder):
+            return [{"name": "film.mkv", "path": folder + "/film.mkv"}]
 
-    server = grpc.server(ThreadPoolExecutor(max_workers=2))
-    handlers = {}
-    for name, request, function, streaming in [
-        ("GetSubFiles", "ListSubFileRequest", listing, True),
-        ("CreateFolder", "CreateFolderRequest", mkdir, False),
-        ("AddOfflineFiles", "AddOfflineFileRequest", submit, False),
-        ("ListOfflineFilesByPath", "FileRequest", status, False),
-    ]:
-        factory = grpc.unary_stream_rpc_method_handler if streaming else grpc.unary_unary_rpc_method_handler
-        handlers[name] = factory(
-            function,
-            request_deserializer=M[request].FromString,
-            response_serializer=lambda m: m.SerializeToString(),
-        )
-    server.add_generic_rpc_handlers(
-        (grpc.method_handlers_generic_handler("clouddrive.CloudDriveFileSrv", handlers),)
-    )
-    port = server.add_insecure_port("127.0.0.1:0")
-    server.start()
+
     try:
         app = create_app(tmp_path, worker=False)
         c = TestClient(app)
@@ -99,8 +77,8 @@ def test_catalog_to_library_survives_restart_without_duplicate(tmp_path):
             "/api/connections",
             json={
                 "name": "Protocol fixture",
-                "kind": "cd2",
-                "config": {"url": f"http://127.0.0.1:{port}", "token": "test-token", "root": "/115/Movies"},
+                "kind": "guangya",
+                "config": {"access_token": "test", "root": "/Movies"},
             },
         ).json()
         sub = c.post(
@@ -113,6 +91,7 @@ def test_catalog_to_library_survives_restart_without_duplicate(tmp_path):
             },
         ).json()
         engine = app.state.engine
+        engine.downloader_factory = lambda c: Drive()
         engine.ingest(sub["id"], [{"subject_id": "old", "title": "Historical"}])
         engine.search_waiting()
         assert c.get("/api/tasks").json() == []
@@ -127,6 +106,7 @@ def test_catalog_to_library_survives_restart_without_duplicate(tmp_path):
         app.state.engine.tick()
         assert c.get("/api/tasks").json()[0]["status"] == "downloading"
         restarted = create_app(tmp_path, worker=False)
+        restarted.state.engine.downloader_factory = lambda c: Drive()
         restarted.state.store.recover()
         state["status"] = 2
         restarted.state.engine.tick()
@@ -135,6 +115,5 @@ def test_catalog_to_library_survives_restart_without_duplicate(tmp_path):
         assert library[0]["id"] == job["id"]
         assert state["submitted"] == 1
     finally:
-        server.stop(0).wait()
         http.shutdown()
         http.server_close()

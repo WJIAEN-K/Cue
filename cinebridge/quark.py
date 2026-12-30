@@ -12,14 +12,16 @@ a bare fetch may be refused, which callers must surface honestly.
 from __future__ import annotations
 
 import os
-import time
 import uuid
 from urllib.parse import quote, urlsplit
 
 import httpx
 
 from .connectors import _discover_system_http_proxy
-from .core import parse_quark_share_url  # noqa: F401  (re-exported)
+from .core import (
+    parse_quark_share_url,  # noqa: F401  (re-exported)
+    transfer_checkpoint,
+)
 
 QUARK_BASE = "https://drive-pc.quark.cn"
 QUARK_QUERY = {"pr": "ucpro", "fr": "pc", "uc_param_str": ""}
@@ -139,6 +141,7 @@ class QuarkClient:
         }
 
     def _call(self, method, path, params=None, body=None, ua=UA):
+        transfer_checkpoint()
         merged = dict(QUARK_QUERY)
         merged.update(params or {})
         r = self.http.request(
@@ -231,7 +234,7 @@ class QuarkClient:
                               params={"task_id": task_id, "retry_index": str(i)})
             if int((data or {}).get("status") or 0) == 2:
                 return True
-            time.sleep(delay)
+            transfer_checkpoint(delay)
         return False
 
     # -- own drive ----------------------------------------------------------

@@ -57,8 +57,8 @@ def test_demo_mode_allows_search_and_blocks_all_private_mutations(tmp_path):
             "year": 2014,
             "resolution": 2160,
             "size": 25_000_000_000,
-            "magnet": "magnet:?xt=urn:btih:" + "1a" * 20,
-            "format": "magnet",
+            "share_url": "https://www.guangyapan.com/s/1a1a1a1a",
+            "format": "share",
         },
         "import",
     )
@@ -75,17 +75,14 @@ def test_demo_mode_allows_search_and_blocks_all_private_mutations(tmp_path):
 
     st = client.get("/api/cue/state").json()
     assert st["demo_mode"] is True
-    assert st["mode"] == "magnet"
+    assert st["mode"] == "demo"
     assert st["has_guangya"] is False
 
     sr = client.get("/api/search?q=星际穿越")
     assert sr.status_code == 200
     assert len(sr.json()["items"]) == 1
+    assert sr.json()["items"][0]["format"] == "share"
     rid = sr.json()["items"][0]["id"]
-
-    rv = client.post(f"/api/resources/{rid}/resolve")
-    assert rv.status_code == 200
-    assert rv.json()["magnet"].startswith("magnet:?xt=urn:btih:")
 
     for method, path, payload in [
         ("POST", "/api/cue/douban", {"input": "ahbei", "enabled": True}),
@@ -113,8 +110,8 @@ def test_shortcut_ios_multipart_and_double_slash_and_two_pass_strict(tmp_path):
             "year": 2015,
             "resolution": 1080,
             "size": 1_000_000_000,
-            "magnet": "magnet:?xt=urn:btih:" + "9f" * 20,
-            "format": "magnet",
+            "share_url": "https://www.guangyapan.com/s/9f9f9f9f",
+            "format": "share",
         },
         "import",
     )
@@ -125,8 +122,8 @@ def test_shortcut_ios_multipart_and_double_slash_and_two_pass_strict(tmp_path):
             "year": 2019,
             "resolution": 2160,
             "size": 18_000_000_000,
-            "magnet": "magnet:?xt=urn:btih:" + "2b" * 20,
-            "format": "magnet",
+            "share_url": "https://www.guangyapan.com/s/2b2b2b2b",
+            "format": "share",
         },
         "import",
     )
@@ -159,23 +156,11 @@ def test_shortcut_ios_multipart_and_double_slash_and_two_pass_strict(tmp_path):
 
 def test_reverse_proxy_origin_allowed_and_cross_site_blocked(tmp_path):
     app = create_app(tmp_path, worker=False, use_default_source=False)
-    res_item = app.state.store.cache_resource(
-        {
-            "title": "沙丘2",
-            "name": "Dune.Part.Two.2024.2160p.中字",
-            "year": 2024,
-            "resolution": 2160,
-            "size": 20_000_000_000,
-            "magnet": "magnet:?xt=urn:btih:" + "3c" * 20,
-            "format": "magnet",
-        },
-        "import",
-    )
     client = TestClient(app)
 
     # Reverse proxy forwards Host: 127.0.0.1:8766 with X-Forwarded-Host: cue.my-fnos.cn:8443
     r_ok = client.post(
-        f"/api/resources/{res_item['id']}/resolve",
+        "/api/import", json={"title": "Film", "share_url": "https://pan.quark.cn/s/abc"},
         headers={
             "Host": "127.0.0.1:8766",
             "Origin": "https://cue.my-fnos.cn:8443",
@@ -187,7 +172,7 @@ def test_reverse_proxy_origin_allowed_and_cross_site_blocked(tmp_path):
 
     # Evil cross-site origin must still be rejected with 403
     r_evil = client.post(
-        f"/api/resources/{res_item['id']}/resolve",
+        "/api/import", json={"title": "Film", "share_url": "https://pan.quark.cn/s/abc"},
         headers={
             "Host": "127.0.0.1:8766",
             "Origin": "https://evil.example.com",
@@ -197,7 +182,7 @@ def test_reverse_proxy_origin_allowed_and_cross_site_blocked(tmp_path):
     assert r_evil.status_code == 403
 
     r_sec = client.post(
-        f"/api/resources/{res_item['id']}/resolve",
+        "/api/import", json={"title": "Film", "share_url": "https://pan.quark.cn/s/abc"},
         headers={
             "Host": "cue.my-fnos.cn",
             "Origin": "https://cue.my-fnos.cn",
@@ -208,23 +193,23 @@ def test_reverse_proxy_origin_allowed_and_cross_site_blocked(tmp_path):
 
 
 def test_parse_release_handles_numeric_and_scifi_year_titles():
-    r1 = parse_release("银翼杀手2049.Blade.Runner.2049.2017.2160p.BluRay.x265.中字.torrent")
+    r1 = parse_release("银翼杀手2049.Blade.Runner.2049.2017.2160p.BluRay.x265.中字")
     assert r1["year"] == 2017
     assert r1["resolution"] == 2160
     assert choose_candidate("银翼杀手 2049", 2017, [r1]) is not None
 
-    r2 = parse_release("1917.2019.2160p.UHD.BluRay.x265.中字.torrent")
+    r2 = parse_release("1917.2019.2160p.UHD.BluRay.x265.中字")
     assert r2["title"] == "1917"
     assert r2["year"] == 2019
     assert choose_candidate("1917", 2019, [r2]) is not None
 
-    r3 = parse_release("2048.奥本海默.Oppenheimer.2023.2160p.BluRay.中字.torrent")
+    r3 = parse_release("2048.奥本海默.Oppenheimer.2023.2160p.BluRay.中字")
     assert r3["year"] == 2023
     assert "奥本海默" in r3["title"]
     assert choose_candidate("奥本海默", 2023, [r3]) is not None
 
 
-def test_deleting_or_cancelling_task_releases_watchlist_and_promotes_ready_magnets(tmp_path):
+def test_deleting_or_cancelling_task_releases_watchlist(tmp_path):
     app = create_app(tmp_path, worker=False, use_default_source=False)
     store = app.state.store
     engine = app.state.engine
@@ -235,11 +220,9 @@ def test_deleting_or_cancelling_task_releases_watchlist_and_promotes_ready_magne
     engine.ingest(sub["id"], [{"subject_id": "100", "title": "星际穿越", "year": 2014}])
     wl = store.watchlist()[0]
 
-    # Simulate ready_magnet promoted when switching to GuangYaPan
-    mag = "magnet:?xt=urn:btih:" + "4d" * 20
-    with store.db() as db:
-        db.execute("UPDATE watchlist SET status='ready_magnet', best_magnet=? WHERE id=?", (mag, wl["id"]))
-    assert engine.promote_ready_magnets_to_drive(drive["id"]) == 1
+    store.save_subscription({**sub, "auto_download": True, "downloader_id": drive["id"]})
+    store.cache_resource({"title": "星际穿越", "name": "星际穿越.2014.中字", "share_url": "https://pan.quark.cn/s/abc"}, "import")
+    engine.search_waiting()
     wl_q = store.watchlist()[0]
     assert wl_q["status"] == "queued" and wl_q["task_id"]
 

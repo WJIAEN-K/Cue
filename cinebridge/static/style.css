@@ -919,6 +919,17 @@ input[type="search"]::-webkit-search-results-decoration {
   font-size: 12.5px;
 }
 
+.task-cancel {
+  color: #ff918b;
+  background: rgba(255, 105, 97, 0.1);
+  min-height: 36px;
+  white-space: nowrap;
+}
+
+.task-cancel:hover {
+  background: rgba(255, 105, 97, 0.2);
+}
+
 .text-link {
   display: inline-flex;
   align-items: center;
@@ -1998,6 +2009,7 @@ dialog > #toast {
     padding: 52px 10px calc(114px + env(safe-area-inset-bottom, 0px));
   }
   body.has-drawer .dock-wrap {
+    visibility: hidden;
     opacity: 0;
     pointer-events: none;
     transform: translate3d(0, 14px, 0);

@@ -297,10 +297,6 @@
     searchResults: null,
     searchSeq: 0,
     searchAbort: null,
-    prewarmAbort: null,
-    waitingCopyRids: new Set(),
-    magnetCache: new Map(),
-    magnetInflight: new Map(),
     taskByRid: new Map(),
     cachedDiagText: "",
     drawerMode: "",
@@ -312,8 +308,6 @@
     sheetTab: "watchlist",
     sheetFilter: "",
     pendingSheetRefresh: false,
-    setupMode: "guangya",
-    settingsMode: "guangya",
     qr: null,
     qrScope: "",
     qrTimer: null,
@@ -706,7 +700,7 @@
     return url;
   }
 
-  /* ---------- 基础工具与片名/磁力清洗智能排序函数 ---------- */
+  /* ---------- 基础工具与片名清洗智能排序函数 ---------- */
 
   function esc(val) {
     return String(val ?? "")
@@ -735,7 +729,7 @@
   function cleanMovieTitle(raw) {
     let s = String(raw || "").trim();
     if (!s) return "未命名影片";
-    s = s.replace(/\.torrent$/i, "").trim();
+    s = s.trim();
     s = stripLeadingForumIndex(s);
     const withoutMetaPrefix = s.replace(LEADING_META_BRACKET_RE, "").trim();
     if (withoutMetaPrefix) s = withoutMetaPrefix;
@@ -762,7 +756,6 @@
   function formatSearchDisplayTitle(item) {
     let s = String(item?.name || item?.title || "").trim();
     if (!s) return "未命名资源";
-    s = s.replace(/\.torrent$/i, "");
     // 剥离无意义前导论坛编号（如 2200. / 2857. / 1017.），但完整保留《1917》《2012》《2046》等数字片名
     s = stripLeadingForumIndex(s);
     // 剥离首尾资源站网址水印与纯流水号后缀（如 [4ksj.com]、-62637）
@@ -856,7 +849,6 @@
 
   function extractPrimaryTitlesForSort(item) {
     let s = String(item?.title || item?.name || "").trim();
-    s = s.replace(/\.torrent$/i, "");
     s = stripLeadingForumIndex(s);
     const withoutMetaPrefix = s.replace(LEADING_META_BRACKET_RE, "").trim();
     if (withoutMetaPrefix) s = withoutMetaPrefix;
@@ -965,28 +957,6 @@
     });
   }
 
-  function extractMagnetHash(magnet) {
-    const s = String(magnet || "");
-    const mHex = s.match(/xt=urn:btih:([a-fA-F0-9]{40})\b/);
-    if (mHex) return mHex[1].toLowerCase();
-    const mB32 = s.match(/xt=urn:btih:([a-zA-Z2-7]{32})\b/);
-    if (mB32) {
-      const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-      let bits = "";
-      for (const ch of mB32[1].toUpperCase()) {
-        const idx = alphabet.indexOf(ch);
-        if (idx < 0) return "";
-        bits += idx.toString(2).padStart(5, "0");
-      }
-      let hex = "";
-      for (let i = 0; i + 4 <= 160; i += 4) {
-        hex += parseInt(bits.slice(i, i + 4), 2).toString(16);
-      }
-      return hex;
-    }
-    return "";
-  }
-
   function formatRes(res) {
     const n = Number(res) || 0;
     if (n >= 2160) return "4K";
@@ -1084,11 +1054,6 @@
     }
   }
 
-  function isMagnetCopyButton(btn) {
-    const act = btn?.dataset?.action || "";
-    return act === "copy-magnet" || act === "copy-raw-magnet";
-  }
-
   function rememberOrigButtonLabel(btn, fallbackLabel = "") {
     if (!btn) return fallbackLabel;
     if (btn.dataset.origLabel) return btn.dataset.origLabel;
@@ -1110,7 +1075,7 @@
     const prevTimer = copyFeedbackTimers.get(btn);
     if (prevTimer) clearTimeout(prevTimer);
     const baseLabel =
-      restoreText || rememberOrigButtonLabel(btn, isMagnetCopyButton(btn) ? "复制磁力" : "复制");
+      restoreText || rememberOrigButtonLabel(btn, "复制");
     btn.dataset.origLabel = baseLabel;
     btn.classList.remove("is-ready-copy");
     btn.classList.add("is-copied");
@@ -1125,12 +1090,9 @@
     copyFeedbackTimers.set(btn, timer);
   }
 
-  function markButtonReadyToCopy(btn, payload = "") {
+  function markButtonReadyToCopy(btn) {
     if (!btn || !btn.isConnected) return;
-    rememberOrigButtonLabel(btn, isMagnetCopyButton(btn) ? "复制磁力" : "复制");
-    if (isMagnetCopyButton(btn) && payload && String(payload).startsWith("magnet:?")) {
-      btn.dataset.magnet = payload;
-    }
+    rememberOrigButtonLabel(btn, "复制");
     btn.disabled = false;
     btn.classList.remove("is-copied");
     btn.classList.add("is-ready-copy");
@@ -1144,9 +1106,7 @@
       return false;
     }
     if (triggerBtn) rememberOrigButtonLabel(triggerBtn);
-    const retryMsg = isMagnetCopyButton(triggerBtn)
-      ? "磁力已就绪，再点一下即可复制"
-      : "复制受浏览器限制，请再点一下按钮";
+    const retryMsg = "复制受浏览器限制，请再点一下按钮";
     if (execCopyFallback(str)) {
       if (triggerBtn) flashCopiedButton(triggerBtn);
       if (successMessage) showToast(successMessage);
@@ -1161,7 +1121,7 @@
         })
         .catch(() => {
           if (triggerBtn) {
-            markButtonReadyToCopy(triggerBtn, str);
+            markButtonReadyToCopy(triggerBtn);
             showToast(retryMsg);
           } else {
             showToast("请再点一下完成复制");
@@ -1170,7 +1130,7 @@
       return true;
     }
     if (triggerBtn) {
-      markButtonReadyToCopy(triggerBtn, str);
+      markButtonReadyToCopy(triggerBtn);
       showToast(retryMsg);
     } else {
       showToast("复制未成功，请重试");
@@ -1312,7 +1272,7 @@
       .map((t) => `${t.id}:${t.status}:${Math.round(t.progress || 0)}:${t.message || ""}`)
       .join("|");
     const wl = (data.watchlist || [])
-      .map((w) => `${w.id}:${w.status}:${w.task_id || ""}:${w.best_magnet ? 1 : 0}`)
+      .map((w) => `${w.id}:${w.status}:${w.task_id || ""}`)
       .join("|");
     const srcs = (data.sources || []).map((s) => `${s.id}:${s.enabled}`).join(",");
     const remoteFlag = `${Boolean(data.remote_password_enabled)}:${Boolean(data.is_external_request)}:${data.lan_url || ""}`;
@@ -1337,17 +1297,25 @@
     return 0;
   }
 
+  const activeTaskStatuses = new Set(["queued", "submitting", "submitted", "downloading", "downloaded"]);
+
+  function cancelTaskButton(task) {
+    const label = task.status === "queued" ? "取消排队" : "取消转存";
+    return `<button type="button" class="ghost btn-sm task-cancel" data-action="task-cancel"
+      data-tid="${esc(task.id)}" aria-label="${label}《${esc(cleanMovieTitle(task.title))}》">${label}</button>`;
+  }
+
   function taskMaps() {
     const byId = new Map();
-    const byHash = new Map();
+    const byShare = new Map();
     const byCleanTitle = new Map();
     for (const t of state.data?.tasks || []) {
       if (t.status === "cancelled") continue;
       byId.set(t.id, t);
-      if (t.info_hash) {
-        const prevH = byHash.get(t.info_hash);
+      if (t.share_key) {
+        const prevH = byShare.get(t.share_key);
         if (!prevH || taskStatusRank(t.status) > taskStatusRank(prevH.status)) {
-          byHash.set(t.info_hash, t);
+          byShare.set(t.share_key, t);
         }
       }
       const k = cleanMovieTitle(t.title).toLowerCase();
@@ -1358,7 +1326,7 @@
         }
       }
     }
-    return { byId, byHash, byCleanTitle };
+    return { byId, byShare, byCleanTitle };
   }
 
   function buildFeaturedDeck() {
@@ -1481,10 +1449,6 @@
       if (isGuangyaMode && linkedTask?.status === "completed") {
         statusTone = "ok";
         statusMeta = "已入库光鸭";
-      } else if (w.status === "ready_magnet" && w.best_magnet) {
-        const rTag = formatRes(w.best_resolution);
-        statusTone = "ok";
-        statusMeta = rTag ? `已出 ${rTag} 片源` : "已出高清片源";
       } else if (w.status === "waiting" && subEnabled) {
         statusTone = "blue";
         statusMeta = "自动追更中";
@@ -1545,26 +1509,20 @@
     } else {
       modePill.hidden = false;
       modeDot.className = "status-dot";
-      if (d.mode === "guangya") {
-        if (d.has_guangya) {
-          modeDot.classList.add("ok");
-          const acct = d.drive?.config?.account || d.drive?.name || "guangya";
-          modeLabel.textContent = "光鸭自动入库";
-          modePill.title = `${acct} · 保存到 ${d.drive?.config?.root || "/Mediary Scout"}`;
-        } else {
-          modeDot.classList.add("warn");
-          modeLabel.textContent = "连接光鸭云盘";
-          modePill.title = "点击扫码连接 光鸭云盘或切换纯复制磁力";
-        }
+      if (d.has_guangya) {
+        modeDot.classList.add("ok");
+        const acct = d.drive?.config?.account || d.drive?.name || "guangya";
+        modeLabel.textContent = "光鸭自动入库";
+        modePill.title = `${acct} · 保存到 ${d.drive?.config?.root || "/Mediary Scout"}`;
       } else {
-        modeDot.classList.add("blue");
-        modeLabel.textContent = "纯复制磁力";
-        modePill.title = "当前为纯复制磁力模式 · 点击可连接 光鸭云盘";
+        modeDot.classList.add("warn");
+        modeLabel.textContent = "连接光鸭云盘";
+        modePill.title = "点击扫码连接光鸭云盘";
       }
     }
 
     const runningTasks = (d.tasks || []).filter((t) =>
-      ["queued", "submitting", "submitted", "downloading", "downloaded"].includes(t.status)
+      activeTaskStatuses.has(t.status)
     );
     const issueTasks = (d.tasks || []).filter((t) => t.status === "failed" || t.status === "needs_review");
     const tasksDot = $(".status-dot", tasksPill);
@@ -1634,26 +1592,12 @@
         }
         return "绑定豆瓣或存入影片后，你的私人海报墙会自动呈现在这里";
       }
-      // 纯复制磁力模式：绝不显示任何 "光鸭云盘 0 部" 字样
-      if (d.douban) {
-        const readyCount = wl.filter((w) => w.status === "ready_magnet" && w.best_magnet).length;
-        const waitingCount = wl.filter((w) => w.status === "waiting").length;
-        const suffix =
-          readyCount > 0
-            ? ` · 已出高清磁力 ${readyCount} 部`
-            : waitingCount > 0
-              ? ` · 自动追更 ${waitingCount} 部`
-              : "";
-        return `${doubanDisplayName(d.douban)} 的豆瓣想看 ${wlCount} 部${suffix}`;
-      }
+      if (d.douban) return `${doubanDisplayName(d.douban)} 的豆瓣想看 ${wlCount} 部`;
       return "绑定豆瓣账号后，你在豆瓣点「想看」的电影会自动呈现在这里";
     }
-    if (d.mode === "guangya") {
-      return d.has_guangya
-        ? "在豆瓣点一下「想看」，自动收 4K / 1080P 高清片存入 光鸭云盘"
-        : "点海报即刻搜 4K 高清片；连接光鸭云盘 后可全自动离线入库";
-    }
-    return "点任意海报即刻搜 4K / 1080P 高清片源，一键复制磁力链";
+    return d.has_guangya
+      ? "在豆瓣点一下「想看」，自动选源并转存到光鸭云盘"
+      : "点海报搜索光鸭和夸克分享，连接光鸭云盘即可自动入库";
   }
 
   /* ---------- 120Hz 连续浮点弹簧 + 三段式出场编舞引擎 ---------- */
@@ -2089,7 +2033,7 @@
       return `
         <div class="mine-empty-stage">
           <h2 class="mine-empty-title">在你的设备上开启私人片单与自动入库</h2>
-          <p class="mine-empty-desc">当前为公开在线体验站（可直接搜片并复制 4K 磁力）。一行命令部署到你的电脑或飞牛 NAS 后，即可扫码绑定光鸭云盘 与豆瓣「想看」24 小时自动入库，登录态 100% 保存在你本地。</p>
+          <p class="mine-empty-desc">当前为公开在线体验站（可直接搜片并复制网盘分享链接）。一行命令部署到你的电脑或飞牛 NAS 后，即可扫码绑定光鸭云盘 与豆瓣「想看」24 小时自动入库，登录态 100% 保存在你本地。</p>
           <div class="mine-empty-actions">
             <button type="button" class="primary btn-sm" data-action="open-settings-douban">两分钟部署到本机</button>
             <button type="button" class="ghost btn-sm" data-action="switch-deck" data-deck="featured">返回 4K 精选</button>
@@ -2458,11 +2402,6 @@
       state.searchAbort.abort();
       state.searchAbort = null;
     }
-    if (state.prewarmAbort) {
-      state.prewarmAbort.abort();
-      state.prewarmAbort = null;
-    }
-    state.waitingCopyRids.clear();
     state.searching = false;
   }
 
@@ -2523,13 +2462,8 @@
     const seenKeys = new Set();
     const deduped = [];
     for (const it of itemsAll) {
-      if (it?.magnet && !it.info_hash) {
-        const h = extractMagnetHash(it.magnet);
-        if (h) it.info_hash = h;
-      }
-      const k = (it.info_hash || it.ref || it.path || `${it.name || it.title}|${it.size || ""}` || it.id || "")
-        .trim()
-        .toLowerCase();
+      if (it?.format !== "share" || !it.share_url) continue;
+      const k = it.share_key || it.share_url;
       if (!k || seenKeys.has(k)) continue;
       seenKeys.add(k);
       deduped.push(it);
@@ -2557,20 +2491,19 @@
           <div class="drawer-head-left">
             ${backBtnHtml}
             <h2 class="drawer-title" id="drawer-title">${headTitle}</h2>
-            <span class="drawer-sub">正在检索全网 4K / 1080P 片源...</span>
+            <span class="drawer-sub">正在搜索网盘分享…</span>
           </div>
           <button type="button" class="icon-close" data-action="close-drawer" aria-label="关闭搜索结果">×</button>
         </div>
         <div class="drawer-body">
-          <div class="empty-row">正在连接云端片源网关查找高清版本，请稍候...</div>
+          <div class="empty-row">正在查找光鸭和夸克分享，请稍候…</div>
         </div>
       `;
     }
 
-    const mode = state.data?.mode || "magnet";
     const hasGuangya = Boolean(state.data?.has_guangya);
     const { deduped, filtered } = getProcessedSearchItems();
-    const { byId: tasksById, byHash: tasksByHash } = taskMaps();
+    const { byId: tasksById, byShare: tasksByShare } = taskMaps();
 
     const rows = filtered
       .map((it) => {
@@ -2587,46 +2520,30 @@
         for (const tg of featTags) {
           badges.push(`<span class="badge ${tg.cls ? esc(tg.cls) : ""}">${esc(tg.text)}</span>`);
         }
-        if (it.format === "share") badges.push(`<span class="badge ok">光鸭分享 · 秒存</span>`);
+        badges.push(`<span class="badge ok">${it.share_brand === "quark" ? "夸克分享 · 中转" : "光鸭分享 · 转存"}</span>`);
         if (sz) badges.push(`<span class="num">${esc(sz)}</span>`);
         if (it.year) badges.push(`<span class="num">${esc(it.year)}</span>`);
 
-        const knownMag =
-          getCachedMagnetSync(it.id) || (it.magnet && String(it.magnet).startsWith("magnet:?") ? it.magnet : "");
-        const hash = it.info_hash || (knownMag ? extractMagnetHash(knownMag) : "");
-        if (hash && !it.info_hash) it.info_hash = hash;
-
+        const shareKey = it.share_key;
         const mappedTaskId = state.taskByRid.get(it.id);
         const matchedTask =
-          (hash && tasksByHash.get(hash)) || (mappedTaskId && tasksById.get(mappedTaskId)) || null;
+          (shareKey && tasksByShare.get(shareKey)) || (mappedTaskId && tasksById.get(mappedTaskId)) || null;
 
+        const isActive = matchedTask && activeTaskStatuses.has(matchedTask.status);
         let primaryBtn = "";
-        let secondaryBtn = "";
-        const magAttr = knownMag ? ` data-magnet="${esc(knownMag)}"` : "";
-        const isWaitingCopy = state.waitingCopyRids.has(it.id);
-        const copyBtnCls = isWaitingCopy && knownMag ? " is-ready-copy" : "";
-        const copyBtnLabel = isWaitingCopy ? (knownMag ? "点此复制" : "获取中…") : "复制磁力";
-        const copyBtnDisabled = isWaitingCopy && !knownMag ? " disabled" : "";
-
-        if (mode === "guangya") {
-          if (matchedTask && matchedTask.status === "completed") {
-            primaryBtn = `<span class="badge ok">已入库光鸭</span>`;
-          } else if (
-            matchedTask &&
-            ["queued", "submitting", "submitted", "downloading", "downloaded"].includes(matchedTask.status)
-          ) {
-            const pct = matchedTask.status === "downloading" ? ` ${Math.round(matchedTask.progress || 0)}%` : "";
-            primaryBtn = `<span class="badge blue num">正在存光鸭${pct}</span>`;
-          } else if (hasGuangya) {
-            primaryBtn = `<button type="button" class="primary btn-sm" data-action="save-guangya" data-rid="${esc(it.id)}">${it.format === "share" ? "转存光鸭" : "存光鸭"}</button>`;
-          } else {
-            primaryBtn = `<button type="button" class="primary btn-sm" data-action="open-guangya-bind">连接光鸭云盘</button>`;
-          }
-          secondaryBtn = `<button type="button" class="text-link muted${copyBtnCls}" data-action="copy-magnet" data-rid="${esc(it.id)}" data-orig-label="复制磁力"${magAttr}${copyBtnDisabled}>${copyBtnLabel}</button>`;
+        if (matchedTask && matchedTask.status === "completed") {
+          primaryBtn = `<span class="badge ok">已入库光鸭</span>`;
+        } else if (isActive) {
+          const pct = matchedTask.status === "downloading" ? ` ${Math.round(matchedTask.progress || 0)}%` : "";
+          primaryBtn = `<span class="badge blue num">正在存光鸭${pct}</span>`;
+        } else if (hasGuangya) {
+          primaryBtn = `<button type="button" class="primary btn-sm" data-action="save-guangya" data-rid="${esc(it.id)}">转存光鸭</button>`;
         } else {
-          primaryBtn = `<button type="button" class="primary btn-sm${copyBtnCls}" data-action="copy-magnet" data-rid="${esc(it.id)}" data-orig-label="复制磁力"${magAttr}${copyBtnDisabled}>${copyBtnLabel}</button>`;
-          secondaryBtn = `<button type="button" class="text-link" data-action="open-magnet" data-rid="${esc(it.id)}"${magAttr}>下载器打开 ›</button>`;
+          primaryBtn = `<button type="button" class="primary btn-sm" data-action="open-guangya-bind">连接光鸭云盘</button>`;
         }
+        const secondaryBtn = isActive
+          ? cancelTaskButton(matchedTask)
+          : `<button type="button" class="text-link muted" data-action="copy-share" data-rid="${esc(it.id)}">复制分享链接</button>`;
 
         const displayTitle = formatSearchDisplayTitle(it);
         return `
@@ -2653,7 +2570,7 @@
       } else if (deduped.length > 0 && state.filterRes !== "all") {
         emptyHtml = `<div class="empty-row"><span>当前画质筛选下没有匹配片源，可切回“全部”查看其他清晰度版本。</span><button type="button" class="ghost btn-sm" data-action="filter-res" data-res="all">切回全部 (${deduped.length})</button></div>`;
       } else {
-        emptyHtml = `<div class="empty-row">未找到相关高清片源，试试更简短的中文片名或英文原名。</div>`;
+        emptyHtml = `<div class="empty-row">未找到光鸭或夸克分享。请尝试其他片名，或在高级设置里检查片源。</div>`;
       }
     }
 
@@ -2714,14 +2631,10 @@
           if (linked.status === "completed") {
             badge = `<span class="badge ok">已入库光鸭</span>`;
             extraBtn = `<button type="button" class="ghost btn-sm" data-action="quick-search" data-title="${esc(clean)}">重搜</button>`;
-          } else if (["queued", "submitting", "submitted", "downloading", "downloaded"].includes(linked.status)) {
+          } else if (activeTaskStatuses.has(linked.status)) {
             badge = `<span class="badge blue">正在存光鸭</span>`;
             extraBtn = "";
           }
-        } else if (w.status === "ready_magnet" && w.best_magnet) {
-          const rTag = formatRes(w.best_resolution);
-          badge = `<span class="badge ok">已找到${rTag ? ` ${rTag}` : "高清"}磁力</span>`;
-          extraBtn = `<button type="button" class="primary btn-sm" data-action="copy-raw-magnet" data-magnet="${esc(w.best_magnet)}">复制磁力</button>`;
         } else if (w.status === "waiting" && sub?.enabled) {
           badge = `<span class="badge blue">自动追更中</span>`;
         } else if (w.status === "baseline" || w.status === "needs_review") {
@@ -2765,7 +2678,7 @@
       if (d.demo_mode) {
         bodyHtml = `
           <div class="empty-row">
-            <span>当前为公开在线体验站（可直接搜片并复制 4K 磁力）。一行命令部署到你的电脑或飞牛 NAS 后，即可绑定豆瓣「想看」与 光鸭云盘全自动入库。</span>
+            <span>当前为公开在线体验站（可直接搜片并复制网盘分享链接）。一行命令部署到你的电脑或飞牛 NAS 后，即可绑定豆瓣「想看」与 光鸭云盘全自动入库。</span>
             <button type="button" class="primary btn-sm" data-action="open-settings-douban">两分钟部署到本机</button>
           </div>
         `;
@@ -2822,7 +2735,7 @@
             `;
           } else if (t.status === "downloading") {
             const pct = Math.max(0, Math.min(100, Math.round(t.progress || 0)));
-            badge = `<span class="badge blue num">下载中 ${pct}%</span>`;
+            badge = `<span class="badge blue num">转存中 ${pct}%</span>`;
             extra = `<progress class="task-progress" max="100" value="${pct}"></progress>`;
           } else if (t.status === "submitted" || t.status === "downloaded" || t.status === "submitting") {
             badge = `<span class="badge blue">正在入库</span>`;
@@ -2830,7 +2743,7 @@
           } else if (t.status === "failed") {
             badge = `<span class="badge danger">失败</span>`;
             // 优先醒目展示真实 光鸭错误原因，不再被 t.folder 短路吞掉
-            subInfoHtml = `<span class="task-err-text">${esc(t.message || "提交失败，请检查 光鸭登录态或离线配额")}</span>`;
+            subInfoHtml = `<span class="task-err-text">${esc(t.message || "提交失败，请检查 光鸭登录态或可用空间")}</span>`;
             actions = `
               <button type="button" class="ghost btn-sm" data-action="task-retry" data-tid="${esc(t.id)}">重试</button>
               <button type="button" class="text-link danger" data-action="task-delete" data-tid="${esc(t.id)}">移除</button>
@@ -2842,8 +2755,9 @@
               <button type="button" class="ghost btn-sm" data-action="task-retry-confirm" data-tid="${esc(t.id)}">确认重试</button>
               <button type="button" class="text-link danger" data-action="task-delete" data-tid="${esc(t.id)}">移除</button>
             `;
-          } else if (t.status === "queued") {
-            actions = `<button type="button" class="text-link muted" data-action="task-cancel" data-tid="${esc(t.id)}">取消</button>`;
+          }
+          if (activeTaskStatuses.has(t.status)) {
+            actions = cancelTaskButton(t);
           }
           return `
             <li class="row-item">
@@ -2969,7 +2883,6 @@
         stopQrPoll();
         state.qr = { done: true, account: res.account, statusText: `已连上光鸭云盘（${res.account}）` };
         await loadState({ silent: true });
-        state.settingsMode = state.data?.mode || "guangya";
         refreshLiveSurfaces();
         showToast(`已绑定光鸭云盘（${res.account}）`);
         if (scope === "settings") {
@@ -3141,10 +3054,8 @@
     const doubanVal = prevDoubanDraft !== undefined ? prevDoubanDraft : d.douban ? d.douban.user_id : "";
     const drive = d.drive;
     const rootVal = drive?.config?.root || "/Mediary Scout";
-    const isGuangya = state.setupMode === "guangya";
 
-    const driveBlock = isGuangya
-      ? drive
+    const driveBlock = drive
         ? `
           <div class="connected-bar">
             <div class="connected-title">
@@ -3173,9 +3084,6 @@
             <button type="button" class="primary" data-action="qr-start" data-scope="setup">扫码绑定光鸭云盘</button>
           </div>
           <div id="qr-slot">${state.qrScope === "setup" ? renderQrBlockHtml() : ""}</div>
-        `
-      : `
-          <div class="step-desc">不需要光鸭云盘 也不需要 NAS。搜片和豆瓣追更都会自动整理好高清磁力链，点一下直接复制或唤起本机下载器。</div>
         `;
 
     contentEl.innerHTML = `
@@ -3198,17 +3106,13 @@
         <section class="step-block">
           <div class="step-kicker">第 2 步</div>
           <h2 class="step-title">片子找到后放哪里</h2>
-          <p class="step-desc">有 光鸭云盘走全自动入库；没有网盘就走纯复制磁力模式，界面清爽无多余提示。</p>
-          <div class="segmented" role="tablist" aria-label="保存方式">
-            <button type="button" role="tab" aria-selected="${isGuangya}" class="${isGuangya ? "active" : ""}" data-action="setup-mode" data-mode="guangya">光鸭云盘全自动</button>
-            <button type="button" role="tab" aria-selected="${!isGuangya}" class="${!isGuangya ? "active" : ""}" data-action="setup-mode" data-mode="magnet">纯复制磁力</button>
-          </div>
+          <p class="step-desc">连接光鸭云盘后，自动转存网盘分享。</p>
           <div class="mode-panel">${driveBlock}</div>
         </section>
 
         <div class="setup-footer">
           <button type="button" class="text-link muted" data-action="setup-skip">返回海报舞台 ›</button>
-          <button type="button" class="primary" id="setup-finish-btn" data-action="setup-finish">${isGuangya ? (drive ? "完成并进入 Cue" : "扫码后点击完成") : "进入 Cue"}</button>
+          <button type="button" class="primary" id="setup-finish-btn" data-action="setup-finish">${drive ? "完成并进入 Cue" : "扫码后点击完成"}</button>
         </div>
         <p class="help" style="margin:14px 4px 0;opacity:0.65;font-size:12px;line-height:1.55;text-align:center;">免责声明：Cue 仅为开源本地媒体库自动化管理工具，不存储或传播任何音视频文件，仅供个人技术学习与管理合法享有版权的内容，请支持正版。</p>
       </div>
@@ -3254,13 +3158,16 @@
       advOpen: Boolean(adv?.open),
       doubanInput: $("#settings-douban-input", dialogContent)?.value,
       doubanEnabled: $("#settings-douban-enabled", dialogContent)?.checked,
+      aiBaseUrl: $("#ai-base-url", dialogContent)?.value,
+      aiModel: $("#ai-model", dialogContent)?.value,
+      aiApiKey: $("#ai-api-key", dialogContent)?.value,
       remotePassword: $("#remote-access-password", dialogContent)?.value,
       srcKind: $("#src-kind", dialogContent)?.value,
       srcName: $("#src-name", dialogContent)?.value,
       srcUrl: $("#src-url", dialogContent)?.value,
       srcToken: $("#src-token", dialogContent)?.value,
       impTitle: $("#imp-title", dialogContent)?.value,
-      impMagnet: $("#imp-magnet", dialogContent)?.value,
+      impShare: $("#imp-share", dialogContent)?.value,
       cd2Url: $("#cd2-url", dialogContent)?.value,
       cd2Root: $("#cd2-root", dialogContent)?.value,
       cd2Token: $("#cd2-token", dialogContent)?.value,
@@ -3275,13 +3182,16 @@
     }
     const pairs = [
       ["#settings-douban-input", snap.doubanInput],
+      ["#ai-base-url", snap.aiBaseUrl],
+      ["#ai-model", snap.aiModel],
+      ["#ai-api-key", snap.aiApiKey],
       ["#remote-access-password", snap.remotePassword],
       ["#src-kind", snap.srcKind],
       ["#src-name", snap.srcName],
       ["#src-url", snap.srcUrl],
       ["#src-token", snap.srcToken],
       ["#imp-title", snap.impTitle],
-      ["#imp-magnet", snap.impMagnet],
+      ["#imp-share", snap.impShare],
       ["#cd2-url", snap.cd2Url],
       ["#cd2-root", snap.cd2Root],
       ["#cd2-token", snap.cd2Token],
@@ -3310,7 +3220,6 @@
     state.qr = null;
     state.folderReqSeq += 1;
     state.folderBrowser = null;
-    state.settingsMode = state.data?.mode || "magnet";
     if (!state.data.demo_mode && !state.cachedDiagText) {
       refreshDiagnosticsSnapshot();
     }
@@ -3388,7 +3297,7 @@ volumes:
         </div>
         <div class="dialog-body">
           <section class="setting-group" style="padding-bottom:12px;">
-            <p class="step-desc" style="margin:0;">公开体验站已开放 3D 海报舞台与 4K 搜片复制磁力。<strong>光鸭扫码与豆瓣 24 小时自动入库</strong>仅在你自己的设备上运行，凭据 100% 加密保存在本地。</p>
+            <p class="step-desc" style="margin:0;">公开体验站已开放 3D 海报舞台与 4K 搜片与网盘分享。<strong>光鸭扫码与豆瓣 24 小时自动入库</strong>仅在你自己的设备上运行，凭据 100% 加密保存在本地。</p>
           </section>
 
           <section class="setting-group" style="padding:12px 0;">
@@ -3430,7 +3339,6 @@ volumes:
     }
     const sub = d.douban;
     const drive = d.drive;
-    const isGuangya = state.settingsMode === "guangya";
     const rootVal = drive?.config?.root || "/Mediary Scout";
     const sources = (d.connections || []).filter((c) => c.kind !== "guangya" && c.kind !== "cd2");
     const cd2s = (d.connections || []).filter((c) => c.kind === "cd2");
@@ -3438,8 +3346,7 @@ volumes:
       (w) => w.status === "baseline" || w.status === "needs_review"
     ).length;
 
-    const modeSection = isGuangya
-      ? drive
+    const modeSection = drive
         ? `
           <div class="mode-panel">
             <div class="connected-bar">
@@ -3466,22 +3373,12 @@ volumes:
         `
         : `
           <div class="mode-panel">
-            <p class="step-desc">扫码直连 光鸭云盘，搜片和豆瓣想看自动离线入库，不需要装 CloudDrive2。</p>
+            <p class="step-desc">扫码直连 光鸭云盘，搜片和豆瓣想看自动转存入库，不需要装 CloudDrive2。</p>
             <div class="input-row">
               <input id="qr-root-input" class="input" type="text" value="${esc(rootVal)}" placeholder="/Mediary Scout" aria-label="光鸭云盘保存目录" />
               <button type="button" class="primary btn-sm" data-action="qr-start" data-scope="settings">扫码绑定光鸭云盘</button>
             </div>
             <div id="qr-slot">${state.qrScope === "settings" ? renderQrBlockHtml() : ""}</div>
-          </div>
-        `
-      : `
-          <div class="mode-panel">
-            <p class="step-desc">纯复制磁力模式：不依赖光鸭云盘 和 NAS，搜片和豆瓣监测都只提取高清磁力链，一键复制或唤起本机下载器。</p>
-            ${
-              d.mode === "magnet"
-                ? `<button type="button" class="ghost btn-sm" disabled>当前已是此模式</button>`
-                : `<button type="button" class="primary btn-sm" data-action="apply-magnet-mode">切换为纯复制磁力</button>`
-            }
           </div>
         `;
 
@@ -3501,7 +3398,7 @@ volumes:
           </li>`
           )
           .join("")
-      : `<div class="help">${d.has_source ? "当前已内置公开云端片源网关（开箱即用）；你也可以在下方添加私有片源接口。" : "还没有配置片源接口。"}</div>`;
+      : `<div class="help">${d.has_source ? "已启用默认网关。若搜索不到网盘分享，可在下方添加 PanSou 或 JSON 片源。" : "还没有配置片源接口。"}</div>`;
 
     const cd2ListHtml = cd2s
       .map(
@@ -3534,6 +3431,7 @@ volumes:
     dialogContent.innerHTML = `
       <div class="dialog-head">
         <h2 class="dialog-title" id="dialog-title">Cue 设置</h2>
+        <button type="button" class="text-link" style="margin-inline-start:auto;" data-action="jump-ai-config" aria-controls="ai-settings">AI 选源 ↓</button>
         <button type="button" class="icon-close" data-action="close-dialog" aria-label="关闭">×</button>
       </div>
       <div class="dialog-body">
@@ -3565,13 +3463,35 @@ volumes:
 
         <section class="setting-group">
           <div class="setting-head">
-            <h3 class="setting-title">2. 影片去向</h3>
-          </div>
-          <div class="segmented" role="tablist" aria-label="影片去向">
-            <button type="button" role="tab" aria-selected="${isGuangya}" class="${isGuangya ? "active" : ""}" data-action="settings-mode" data-mode="guangya">光鸭云盘全自动</button>
-            <button type="button" role="tab" aria-selected="${!isGuangya}" class="${!isGuangya ? "active" : ""}" data-action="settings-mode" data-mode="magnet">纯复制磁力</button>
+            <h3 class="setting-title">2. 光鸭云盘</h3>
           </div>
           ${modeSection}
+        </section>
+
+        <section class="setting-group" id="ai-settings">
+          <div class="setting-head">
+            <h3 class="setting-title" id="ai-title" tabindex="-1">3. AI 选源（可选）</h3>
+            <span id="ai-status" class="badge ${d.has_ai ? "blue" : ""}" role="status">${d.has_ai ? "已配置" : "未配置"}</span>
+          </div>
+          <p class="step-desc">豆瓣自动入库和缺集巡检时，Cue 会把片名和候选资源名称发给你配置的 AI 接口选源。未配置或调用失败时，按本地规则选源。</p>
+          <form id="ai-config-form" class="stack" aria-labelledby="ai-title" method="post" action="/api/cue/ai-config">
+            <div>
+              <label class="field-label" for="ai-base-url">接口地址（兼容 OpenAI）</label>
+              <input id="ai-base-url" name="base_url" class="input" type="url" maxlength="300" placeholder="https://api.deepseek.com/v1" value="${esc(d.ai_base_url)}" autocapitalize="none" spellcheck="false" />
+            </div>
+            <div>
+              <label class="field-label" for="ai-model">模型名称</label>
+              <input id="ai-model" name="model" class="input" type="text" maxlength="200" placeholder="例如 deepseek-chat" value="${esc(d.ai_model)}" autocapitalize="none" spellcheck="false" />
+            </div>
+            <div>
+              <label class="field-label" for="ai-api-key">API Key（留空保留已保存的密钥）</label>
+              <input id="ai-api-key" name="api_key" class="input" type="password" maxlength="500" autocomplete="off" />
+            </div>
+            <div class="btn-row">
+              <button type="submit" class="primary btn-sm">保存 AI 配置</button>
+              <span class="help">清空接口地址后保存可停用。</span>
+            </div>
+          </form>
         </section>
 
         ${
@@ -3589,7 +3509,7 @@ volumes:
                 return `
         <section class="setting-group">
           <div class="setting-head">
-            <h3 class="setting-title">3. iPhone 侧键识屏入库（Action Button / 轻点背面）</h3>
+            <h3 class="setting-title">4. iPhone 侧键识屏入库（Action Button / 轻点背面）</h3>
           </div>
           <p class="step-desc" style="margin-top:0;">在同一个 Wi-Fi 下安装快捷指令并粘贴下方接口地址（<strong>切勿填 <code>127.0.0.1</code> 或 <code>localhost</code></strong>）；刷到电影画面按一下侧键即可自动识屏入库。</p>
           ${lanRowHtml}
@@ -3604,7 +3524,7 @@ volumes:
 
         <section class="setting-group">
           <div class="setting-head">
-            <h3 class="setting-title">${d.shortcut_available ? "4" : "3"}. 外网访问保护</h3>
+            <h3 class="setting-title">${d.shortcut_available ? "5" : "4"}. 外网访问保护</h3>
             <span class="badge ${d.remote_password_enabled ? "blue" : ""}">${
               d.remote_password_enabled ? "局域网免密 · 外网凭密码访问" : "局域网免密 · 外网已自动拦截"
             }</span>
@@ -3656,10 +3576,9 @@ volumes:
               <form id="add-source-form" class="stack">
                 <label class="field-label" for="src-kind">新增自定义片源</label>
                 <select id="src-kind" class="select">
-                  <option value="gateway">云端搜索网关（推荐）</option>
-                  <option value="alist">AList / OpenList</option>
+                  <option value="gateway">网盘分享搜索网关</option>
                   <option value="json">JSON 订阅清单</option>
-                  <option value="pansou">PanSou 搜片（分享链+磁力，填自建/公共实例地址）</option>
+                  <option value="pansou">PanSou 搜片（网盘分享，填自建/公共实例地址）</option>
                 </select>
                 <input id="src-name" class="input" type="text" placeholder="名称，例如 我的片源" />
                 <input id="src-url" class="input" type="url" placeholder="https://..." required />
@@ -3700,29 +3619,24 @@ volumes:
             </div>
 
             <div class="sub-block">
-              <h4>AI 选源（可选）</h4>
-              <p class="help">${d.has_ai ? "已配置。自动入库（豆瓣等待/巡检补缺）时由 AI 在合规候选里挑源，失败自动回退规则选源。" : "填 OpenAI 兼容接口后，自动入库时由 AI 挑源（治标题噪音）；不填则用家规规则选源。"}</p>
-              <form id="ai-config-form" class="stack">
-                <input id="ai-base-url" class="input" type="url" placeholder="接口地址，如 https://api.deepseek.com/v1" value="${d.ai_base_url || ""}" />
-                <input id="ai-model" class="input" type="text" placeholder="模型名，如 deepseek-chat" value="${d.ai_model || ""}" />
-                <input id="ai-api-key" class="input" type="password" placeholder="API key（留空不修改；清空接口地址保存则停用）" />
-                <div class="btn-row"><button type="submit" class="ghost btn-sm">保存 AI 配置</button></div>
-              </form>
-            </div>
-
-            <div class="sub-block">
-              <h4>手动提交磁力链</h4>
+              <h4>手动导入网盘分享</h4>
               <form id="manual-import-form" class="stack">
-                <input id="imp-title" class="input" type="text" placeholder="片名，例如 沙丘 2 2024" required />
-                <input id="imp-magnet" class="input" type="text" placeholder="magnet:?xt=urn:btih:..." required />
+                <div>
+                  <label class="field-label" for="imp-title">片名</label>
+                  <input id="imp-title" class="input" type="text" maxlength="200" placeholder="例如 沙丘 2 2024" required />
+                </div>
+                <div>
+                  <label class="field-label" for="imp-share">光鸭或夸克分享链接（含提取码）</label>
+                  <input id="imp-share" class="input" type="url" maxlength="4096" placeholder="https://" required />
+                </div>
                 <div class="btn-row">
-                  <button type="submit" class="ghost btn-sm">${d.mode === "guangya" && d.has_guangya ? "存到光鸭云盘" : "保存到本地列表"}</button>
+                  <button type="submit" class="ghost btn-sm">${d.has_guangya ? "存到光鸭云盘" : "保存到本地列表"}</button>
                 </div>
               </form>
             </div>
 
             <div class="sub-block">
-              <h4>旧版 CloudDrive2（CD2）兼容</h4>
+              <h4>CloudDrive2（仅浏览目录）</h4>
               ${cd2ListHtml ? `<ul class="row-list">${cd2ListHtml}</ul>` : `<p class="help">普通用户直接用上方 光鸭扫码即可，无需配置 CD2。</p>`}
               <form id="add-cd2-form" class="stack">
                 <input id="cd2-url" class="input" type="url" placeholder="http://192.168.x.x:19798" required />
@@ -3800,7 +3714,6 @@ volumes:
       state.cachedDiagText = "";
     }
     if (!silent) {
-      state.setupMode = data.has_guangya ? "guangya" : data.mode || "magnet";
       // 开箱第 0 秒直达满血 3D Cover Flow 海报舞台，仅当非演示模式且 URL 显式带 #setup 才进向导页
       const wantSetup = !data.demo_mode && window.location.hash === "#setup";
       state.view = wantSetup ? "setup" : "home";
@@ -3841,19 +3754,9 @@ volumes:
       state.searchAbort = null;
       state.searching = false;
       state.searchResults = res;
-      for (const it of res?.items || []) {
-        if (it?.magnet && String(it.magnet).startsWith("magnet:?")) {
-          if (it.id) setCachedMagnet(it.id, it.magnet);
-          if (!it.info_hash) {
-            const h = extractMagnetHash(it.magnet);
-            if (h) it.info_hash = h;
-          }
-        }
-      }
       if (state.drawerMode === "search") {
         drawerContent.innerHTML = renderSearchDrawerHtml(true);
       }
-      prewarmVisibleSearchMagnets(seq);
     } catch (err) {
       if (seq !== state.searchSeq || err?.name === "AbortError") return;
       state.searchAbort = null;
@@ -3865,111 +3768,6 @@ volumes:
       if (state.drawerMode === "search") {
         drawerContent.innerHTML = renderSearchDrawerHtml(false);
       }
-    }
-  }
-
-  function setCachedMagnet(rid, magnet) {
-    if (!rid || !magnet || !String(magnet).startsWith("magnet:?")) return;
-    if (!state.magnetCache.has(rid) && state.magnetCache.size >= 400) {
-      const oldestKey = state.magnetCache.keys().next().value;
-      if (oldestKey !== undefined) state.magnetCache.delete(oldestKey);
-    }
-    state.magnetCache.set(rid, magnet);
-  }
-
-  function getCachedMagnetSync(rid) {
-    if (!rid) return "";
-    const cached = state.magnetCache.get(rid);
-    if (cached && cached.startsWith("magnet:?")) return cached;
-    const items = state.searchResults?.items || [];
-    const hit = items.find((x) => x.id === rid);
-    if (hit && hit.magnet && String(hit.magnet).startsWith("magnet:?")) {
-      setCachedMagnet(rid, hit.magnet);
-      return hit.magnet;
-    }
-    return "";
-  }
-
-  function findLiveSearchActionBtn(rid, action) {
-    if (!rid || !drawerContent) return null;
-    return drawerContent.querySelector(`[data-action="${CSS.escape(action)}"][data-rid="${CSS.escape(rid)}"]`);
-  }
-
-  function syncResolvedMagnetToDom(rid, magnet) {
-    if (!rid || !magnet || !drawerContent) return;
-    const btns = drawerContent.querySelectorAll(`[data-rid="${CSS.escape(rid)}"]`);
-    for (const b of btns) {
-      b.dataset.magnet = magnet;
-      if (b.dataset.action === "copy-magnet" && state.waitingCopyRids.has(rid)) {
-        markButtonReadyToCopy(b, magnet);
-      }
-    }
-  }
-
-  function resolveResourceMagnet(rid, { signal } = {}) {
-    const syncHit = getCachedMagnetSync(rid);
-    if (syncHit) return Promise.resolve(syncHit);
-    if (state.magnetInflight.has(rid)) return state.magnetInflight.get(rid);
-    const p = api(`/api/resources/${encodeURIComponent(rid)}/resolve`, { method: "POST", signal })
-      .then((res) => {
-        const mag = res?.magnet || "";
-        if (mag && mag.startsWith("magnet:?")) {
-          setCachedMagnet(rid, mag);
-          const h = res?.info_hash || extractMagnetHash(mag);
-          const items = state.searchResults?.items || [];
-          const hit = items.find((x) => x.id === rid);
-          if (hit) {
-            hit.magnet = mag;
-            if (h) hit.info_hash = h;
-          }
-          syncResolvedMagnetToDom(rid, mag);
-        }
-        return mag;
-      })
-      .finally(() => {
-        state.magnetInflight.delete(rid);
-      });
-    state.magnetInflight.set(rid, p);
-    return p;
-  }
-
-  function prewarmVisibleSearchMagnets(seq = state.searchSeq) {
-    if (state.prewarmAbort) {
-      state.prewarmAbort.abort();
-      state.prewarmAbort = null;
-    }
-    const { filtered } = getProcessedSearchItems();
-    if (!filtered.length) return;
-    const queue = [];
-    for (const it of filtered) {
-      if (it.id && !getCachedMagnetSync(it.id)) {
-        queue.push(it.id);
-        if (queue.length >= 16) break;
-      }
-    }
-    if (!queue.length) return;
-    const controller = new AbortController();
-    state.prewarmAbort = controller;
-    let idx = 0;
-    // 局域网 HTTP/1.1 同源仅 6 条并发连接上限，限制后台预热为 2 并发，留足 4 条通道给即时搜片与操作请求
-    const maxConc = window.isSecureContext ? 4 : 2;
-    const concurrency = Math.min(maxConc, queue.length);
-    for (let w = 0; w < concurrency; w++) {
-      (async () => {
-        while (
-          idx < queue.length &&
-          seq === state.searchSeq &&
-          state.drawerMode === "search" &&
-          !controller.signal.aborted
-        ) {
-          const rid = queue[idx++];
-          try {
-            await resolveResourceMagnet(rid, { signal: controller.signal });
-          } catch {
-            // 静默忽略单条预热失败或主动取消
-          }
-        }
-      })();
     }
   }
 
@@ -4028,26 +3826,22 @@ volumes:
         return;
       }
     }
-    if (state.setupMode === "guangya") {
-      if (!state.data?.has_guangya) {
-        showToast("请先点上方“扫码绑定光鸭云盘”，或切到“纯复制磁力”模式");
+    if (!state.data?.has_guangya) {
+      showToast("请先点上方“扫码绑定光鸭云盘”");
+      if (finishBtn) finishBtn.textContent = origText;
+      return;
+    }
+    const rootInput = ($("#setup-root-input")?.value || "").trim();
+    if (rootInput && rootInput !== state.data?.drive?.config?.root) {
+      try {
+        await api("/api/guangya/folder", { method: "POST", body: { root: rootInput, create: true } });
+      } catch (err) {
+        showToast(sanitizeUserErrorMessage(err, "目录保存失败"));
         if (finishBtn) finishBtn.textContent = origText;
         return;
       }
-      const rootInput = ($("#setup-root-input")?.value || "").trim();
-      if (rootInput && rootInput !== state.data?.drive?.config?.root) {
-        try {
-          await api("/api/guangya/folder", { method: "POST", body: { root: rootInput, create: true } });
-        } catch (err) {
-          showToast(sanitizeUserErrorMessage(err, "目录保存失败"));
-          if (finishBtn) finishBtn.textContent = origText;
-          return;
-        }
-      }
-      await api("/api/cue/mode", { method: "POST", body: { mode: "guangya", setup_done: true } });
-    } else {
-      await api("/api/cue/mode", { method: "POST", body: { mode: "magnet", setup_done: true } });
     }
+    await api("/api/cue/mode", { method: "POST", body: { mode: "guangya", setup_done: true } });
     stopQrPoll();
     state.qr = null;
     state.folderBrowser = null;
@@ -4071,6 +3865,11 @@ volumes:
     const action = btn.dataset.action;
 
     try {
+      if (action === "jump-ai-config") {
+        $("#ai-settings").scrollIntoView({ block: "start" });
+        $("#ai-title").focus({ preventScroll: true });
+        return;
+      }
       if (action === "patrol-now") {
         try {
           await api("/api/cue/patrol", { method: "POST", body: {} });
@@ -4224,13 +4023,6 @@ volumes:
             btn.textContent = origText;
           }
         }
-      } else if (action === "setup-mode") {
-        stopQrPoll();
-        state.qr = null;
-        state.folderReqSeq += 1;
-        state.folderBrowser = null;
-        state.setupMode = btn.dataset.mode;
-        renderSetupView({ animate: false });
       } else if (action === "setup-finish") {
         btn.disabled = true;
         try {
@@ -4257,11 +4049,10 @@ volumes:
           state.qr = null;
           state.folderBrowser = null;
           await loadState({ silent: true });
-          state.settingsMode = state.data?.mode || "magnet";
           refreshLiveSurfaces();
           if (dialogEl.open) renderSettingsDialog();
           else if (state.view === "setup") renderSetupView({ animate: false });
-          showToast("已解绑 光鸭云盘，自动切回纯复制磁力模式");
+          showToast("已解绑 光鸭云盘");
         } finally {
           if (btn.isConnected) btn.disabled = false;
         }
@@ -4311,42 +4102,6 @@ volumes:
         } finally {
           if (btn.isConnected) btn.disabled = false;
         }
-      } else if (action === "settings-mode") {
-        if (btn.disabled) return;
-        btn.disabled = true;
-        try {
-          stopQrPoll();
-          state.qr = null;
-          state.folderReqSeq += 1;
-          state.folderBrowser = null;
-          state.settingsMode = btn.dataset.mode;
-          if (state.settingsMode === "guangya" && state.data?.has_guangya && state.data?.mode !== "guangya") {
-            await api("/api/cue/mode", { method: "POST", body: { mode: "guangya", setup_done: true } });
-            await loadState({ silent: true });
-            refreshLiveSurfaces();
-            showToast("已切换为 光鸭自动入库模式");
-          } else if (state.settingsMode === "magnet" && state.data?.mode !== "magnet") {
-            await api("/api/cue/mode", { method: "POST", body: { mode: "magnet", setup_done: true } });
-            await loadState({ silent: true });
-            refreshLiveSurfaces();
-            showToast("已切换为纯复制磁力模式");
-          }
-          if (dialogEl.open && !state.dialogClosing) renderSettingsDialog({ preserveDrafts: true });
-        } finally {
-          if (btn.isConnected) btn.disabled = false;
-        }
-      } else if (action === "apply-magnet-mode") {
-        if (btn.disabled) return;
-        btn.disabled = true;
-        try {
-          await api("/api/cue/mode", { method: "POST", body: { mode: "magnet", setup_done: true } });
-          await loadState({ silent: true });
-          refreshLiveSurfaces();
-          if (dialogEl.open && !state.dialogClosing) renderSettingsDialog({ preserveDrafts: true });
-          showToast("已切换为纯复制磁力模式");
-        } finally {
-          if (btn.isConnected) btn.disabled = false;
-        }
       } else if (action === "unbind-douban") {
         if (btn.disabled) return;
         btn.disabled = true;
@@ -4376,10 +4131,6 @@ volumes:
         if (hadDrawer && state.overlayDepth > 1) popOverlayHistoryTo(1);
         closeDrawer({ keepHistory: hadDrawer });
         openSettingsDialog();
-        if (!state.data?.demo_mode) {
-          state.settingsMode = "guangya";
-          renderSettingsDialog();
-        }
       } else if (action === "reopen-setup") {
         closeDialog();
         closeDrawer();
@@ -4390,7 +4141,6 @@ volumes:
         setTimeout(() => {
           contentEl.classList.remove("view-fading");
           state.view = "setup";
-          state.setupMode = state.data?.has_guangya ? "guangya" : state.data?.mode || "guangya";
           renderSetupView({ animate: true });
         }, 200);
       } else if (action === "copy-lan-url") {
@@ -4433,7 +4183,6 @@ volumes:
         state.filterRes = btn.dataset.res;
         if (state.drawerMode === "search") {
           drawerContent.innerHTML = renderSearchDrawerHtml(true);
-          prewarmVisibleSearchMagnets(state.searchSeq);
         }
       } else if (action === "save-guangya") {
         const rid = btn.dataset.rid;
@@ -4445,7 +4194,7 @@ volumes:
           if (task?.id && rid) {
             state.taskByRid.set(rid, task.id);
             const hit = (state.searchResults?.items || []).find((x) => x.id === rid);
-            if (hit && task.info_hash) hit.info_hash = task.info_hash;
+            if (hit && task.share_key) hit.share_key = task.share_key;
           }
           // 局部原地立即变更为“正在存光鸭”，零滚动跳动
           if (btn.isConnected) {
@@ -4456,7 +4205,7 @@ volumes:
           }
           await loadState({ silent: true });
           refreshLiveSurfaces();
-          showToast("已提交到 光鸭离线下载");
+          showToast("已提交到光鸭转存队列");
         } catch (err) {
           if (btn.isConnected) {
             btn.disabled = false;
@@ -4464,140 +4213,9 @@ volumes:
           }
           showToast(sanitizeUserErrorMessage(err, "提交光鸭 失败"));
         }
-      } else if (action === "copy-magnet") {
-        const rid = btn.dataset.rid;
-        const readyMag = btn.dataset.magnet || getCachedMagnetSync(rid);
-        if (readyMag && readyMag.startsWith("magnet:?")) {
-          state.waitingCopyRids.delete(rid);
-          copySyncNow(readyMag, "已复制磁力链", btn);
-          return;
-        }
-        const reqSeq = state.searchSeq;
-        const orig = rememberOrigButtonLabel(btn, "复制磁力");
-        if (
-          window.isSecureContext &&
-          navigator.clipboard &&
-          typeof navigator.clipboard.write === "function" &&
-          typeof window.ClipboardItem === "function"
-        ) {
-          btn.disabled = true;
-          state.waitingCopyRids.add(rid);
-          btn.textContent = "获取中…";
-          try {
-            const blobPromise = resolveResourceMagnet(rid).then((mag) => {
-              if (!mag || !mag.startsWith("magnet:?")) throw new Error("无效的磁力链");
-              return new Blob([mag], { type: "text/plain" });
-            });
-            await navigator.clipboard.write([new window.ClipboardItem({ "text/plain": blobPromise })]);
-            state.waitingCopyRids.delete(rid);
-            if (reqSeq !== state.searchSeq || state.drawerMode !== "search") return;
-            const liveBtn = findLiveSearchActionBtn(rid, "copy-magnet") || btn;
-            liveBtn.disabled = false;
-            flashCopiedButton(liveBtn, orig);
-            showToast("已复制磁力链");
-          } catch (err) {
-            if (reqSeq !== state.searchSeq || state.drawerMode !== "search") {
-              state.waitingCopyRids.delete(rid);
-              return;
-            }
-            const liveBtn = findLiveSearchActionBtn(rid, "copy-magnet") || btn;
-            liveBtn.disabled = false;
-            let lateMag = getCachedMagnetSync(rid);
-            if (!lateMag && state.magnetInflight.has(rid)) {
-              try {
-                lateMag = await state.magnetInflight.get(rid);
-              } catch {
-                lateMag = "";
-              }
-            }
-            if (reqSeq !== state.searchSeq || state.drawerMode !== "search") {
-              state.waitingCopyRids.delete(rid);
-              return;
-            }
-            const curBtn = findLiveSearchActionBtn(rid, "copy-magnet") || liveBtn;
-            if (lateMag && lateMag.startsWith("magnet:?")) {
-              if (execCopyFallback(lateMag)) {
-                state.waitingCopyRids.delete(rid);
-                flashCopiedButton(curBtn, orig);
-                showToast("已复制磁力链");
-              } else {
-                markButtonReadyToCopy(curBtn, lateMag);
-                showToast("磁力已就绪，再点一下即可复制");
-              }
-            } else {
-              state.waitingCopyRids.delete(rid);
-              curBtn.classList.remove("is-ready-copy");
-              curBtn.textContent = orig;
-              showToast(sanitizeUserErrorMessage(err, "获取磁力链失败，请稍后重试"));
-            }
-          }
-          return;
-        }
-        btn.disabled = true;
-        state.waitingCopyRids.add(rid);
-        btn.textContent = "获取中…";
-        try {
-          const magnet = await resolveResourceMagnet(rid);
-          if (!magnet || !magnet.startsWith("magnet:?")) throw new Error("无效的磁力链");
-          if (reqSeq !== state.searchSeq || state.drawerMode !== "search") {
-            state.waitingCopyRids.delete(rid);
-            return;
-          }
-          const liveBtn = findLiveSearchActionBtn(rid, "copy-magnet") || btn;
-          liveBtn.disabled = false;
-          if (execCopyFallback(magnet)) {
-            state.waitingCopyRids.delete(rid);
-            flashCopiedButton(liveBtn, orig);
-            showToast("已复制磁力链");
-          } else {
-            markButtonReadyToCopy(liveBtn, magnet);
-            showToast("磁力已就绪，再点一下即可复制");
-          }
-        } catch (err) {
-          state.waitingCopyRids.delete(rid);
-          if (reqSeq !== state.searchSeq || state.drawerMode !== "search") return;
-          const liveBtn = findLiveSearchActionBtn(rid, "copy-magnet") || btn;
-          liveBtn.disabled = false;
-          liveBtn.classList.remove("is-ready-copy");
-          liveBtn.textContent = orig;
-          showToast(sanitizeUserErrorMessage(err, "获取磁力链失败，请稍后重试"));
-        }
-      } else if (action === "open-magnet") {
-        if (btn.disabled) return;
-        const rid = btn.dataset.rid;
-        const readyMag = btn.dataset.magnet || getCachedMagnetSync(rid);
-        const launchMagnet = (mag) => {
-          let copied = execCopyFallback(mag);
-          if (!copied && window.isSecureContext && navigator.clipboard?.writeText) {
-            copied = true;
-            navigator.clipboard.writeText(mag).catch(() => {});
-          }
-          const a = document.createElement("a");
-          a.href = mag;
-          a.rel = "noreferrer";
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          showToast(
-            copied ? "已复制磁力链，正在尝试唤起下载器" : "正在尝试唤起下载器（如需复制请点复制磁力）"
-          );
-        };
-        if (readyMag && readyMag.startsWith("magnet:?")) {
-          launchMagnet(readyMag);
-          return;
-        }
-        const reqSeq = state.searchSeq;
-        btn.disabled = true;
-        try {
-          const magnet = await resolveResourceMagnet(rid);
-          if (!magnet || !magnet.startsWith("magnet:?")) throw new Error("无效的磁力链");
-          if (reqSeq !== state.searchSeq || state.drawerMode !== "search") return;
-          launchMagnet(magnet);
-        } finally {
-          if (btn.isConnected) btn.disabled = false;
-        }
-      } else if (action === "copy-raw-magnet") {
-        copySyncNow(btn.dataset.magnet || "", "已复制高清磁力链", btn);
+      } else if (action === "copy-share") {
+        const item = state.searchResults?.items?.find((it) => it.id === btn.dataset.rid);
+        if (item) copySyncNow(item.share_url, "已复制分享链接", btn);
       } else if (action === "quick-search") {
         const title = btn.dataset.title || "";
         if (state.drawerMode === "sheet") {
@@ -4656,14 +4274,25 @@ volumes:
         }
       } else if (action === "task-cancel") {
         if (btn.disabled) return;
+        const originalLabel = btn.textContent;
         btn.disabled = true;
+        btn.textContent = "取消中…";
         try {
-          await api(`/api/tasks/${encodeURIComponent(btn.dataset.tid)}/cancel`, { method: "POST" });
-          await loadState({ silent: true });
-          refreshLiveSurfaces();
-          showToast("已取消任务");
+          const result = await api(`/api/tasks/${encodeURIComponent(btn.dataset.tid)}/cancel`, { method: "POST" });
+          showToast(result.message || "已取消任务");
+        } catch (err) {
+          if (err.status === 400 && err.message.includes("已提交任务请在")) {
+            showToast("当前服务版本仅支持取消排队任务，重启 Cue 后可取消转存");
+          } else {
+            showToast(sanitizeUserErrorMessage(err, "取消失败，请重试"));
+          }
         } finally {
-          if (btn.isConnected) btn.disabled = false;
+          await loadState({ silent: true }).catch(() => {});
+          refreshLiveSurfaces();
+          if (btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = originalLabel;
+          }
         }
       } else if (action === "task-delete") {
         if (btn.disabled) return;
@@ -4771,19 +4400,6 @@ volumes:
     drawerBackdropDownTarget = null;
   });
 
-  const prewarmRowOnApproach = (e) => {
-    if (state.drawerMode !== "search") return;
-    const row = e.target.closest?.(".row-item");
-    if (!row) return;
-    const btn = row.querySelector?.("[data-rid]");
-    const rid = btn?.dataset?.rid;
-    if (rid && !getCachedMagnetSync(rid)) {
-      resolveResourceMagnet(rid).catch(() => {});
-    }
-  };
-  drawerContent.addEventListener("pointerover", prewarmRowOnApproach, { passive: true });
-  drawerContent.addEventListener("touchstart", prewarmRowOnApproach, { passive: true });
-
   document.addEventListener("submit", async (e) => {
     const form = e.target;
     if (form.id === "settings-douban-form") {
@@ -4851,7 +4467,6 @@ volumes:
       const name = $("#src-name").value.trim() || "默认片源";
       const config = { url };
       if (token) config.token = token;
-      if (kind === "alist") config.root = "/";
       if (submitBtn) submitBtn.disabled = true;
       try {
         await api("/api/connections", { method: "POST", body: { name, kind, config, enabled: true } });
@@ -4869,15 +4484,15 @@ volumes:
       const submitBtn = form.querySelector('[type="submit"]');
       if (submitBtn?.disabled) return;
       const title = $("#imp-title").value.trim();
-      const magnet = $("#imp-magnet").value.trim();
+      const share_url = $("#imp-share").value.trim();
       if (submitBtn) submitBtn.disabled = true;
       try {
-        const item = await api("/api/import", { method: "POST", body: { title, magnet } });
-        if (state.data?.mode === "guangya" && state.data?.has_guangya) {
+        const item = await api("/api/import", { method: "POST", body: { title, share_url } });
+        if (state.data?.has_guangya) {
           await api("/api/tasks", { method: "POST", body: { resource_id: item.id } });
           await loadState({ silent: true });
           refreshLiveSurfaces();
-          showToast("已提交到 光鸭离线下载");
+          showToast("已提交到光鸭转存队列");
         } else {
           showToast("已保存到本地索引，搜片时可直接找到");
         }
@@ -4909,13 +4524,28 @@ volumes:
       }
     } else if (form.id === "ai-config-form") {
       e.preventDefault();
+      const submitBtn = form.querySelector('[type="submit"]');
+      if (submitBtn.disabled) return;
+      submitBtn.disabled = true;
       try {
-        await api("/api/cue/ai-config", { method: "POST", body: { base_url: $("#ai-base-url").value.trim(), model: $("#ai-model").value.trim(), api_key: $("#ai-api-key").value.trim() } });
+        const body = {
+          base_url: form.elements.base_url.value.trim(),
+          model: form.elements.model.value.trim(),
+          api_key: form.elements.api_key.value.trim(),
+        };
+        const result = await api("/api/cue/ai-config", { method: "POST", body });
+        form.elements.api_key.value = "";
+        const status = $("#ai-status", dialogContent);
+        if (status) {
+          status.textContent = result.has_ai ? "已配置" : "未配置";
+          status.classList.toggle("blue", result.has_ai);
+        }
         await loadState({ silent: true });
-        renderSettingsDialog({ openAdvanced: true });
         showToast("AI 配置已保存");
       } catch (err) {
         showToast(sanitizeUserErrorMessage(err, "保存失败"));
+      } finally {
+        submitBtn.disabled = false;
       }
     } else if (form.id === "add-cd2-form") {
       e.preventDefault();
@@ -5091,7 +4721,6 @@ volumes:
       if (state.drawerMode) closeDrawer();
       state.view = nextView;
       if (nextView === "setup") {
-        state.setupMode = d.has_guangya ? "guangya" : d.mode || "magnet";
         renderSetupView({ animate: true });
       } else {
         renderHomeView({ animate: true, choreo: "intro" });

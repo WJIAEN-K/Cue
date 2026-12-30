@@ -1,9 +1,4 @@
-"""Direct GuangYaPan （光鸭云盘） adapter: QR (device-code) login, folder browsing,
-and offline magnet submission via the cloudcollection API.
-
-Implements the same downloader interface as the CD2 adapter
-(prepare / submit / status / media_files / ls / user_info) so the engine,
-Douban sync, shortcut flow and magnet mode stay unchanged.
+"""GuangYaPan QR login, folder browsing, share transfer and upload.
 
 Protocol notes (public web-client API, no official SDK):
 - Account service: https://account.guangyapan.com
@@ -12,7 +7,6 @@ Protocol notes (public web-client API, no official SDK):
   GET  /v1/user/me           -> account identity
 - File service: https://api.guangyapan.com
   POST /userres/v1/file/get_file_list, /nd.bizuserres.s/v1/file/create_dir
-  POST /cloudcollection/v1/resolve_res, /create_task, /list_task
 Credentials (access/refresh token) are only ever kept in the local encrypted
 connection config; refreshed tokens are handed back through ``on_config_update``
 so the caller can persist them.
@@ -20,16 +14,17 @@ so the caller can persist them.
 
 from __future__ import annotations
 
+import contextlib
 import posixpath
 import re
 import secrets
 import time
-from urllib.parse import unquote
+from concurrent.futures import CancelledError
 
 import httpx
 
 from .connectors import _TLS_CTX, _classify_resolved_ip, _discover_system_http_proxy
-from .core import normalize_cloud_path, normalize_magnet, parse_guangya_share_url
+from .core import normalize_cloud_path, parse_guangya_share_url, transfer_checkpoint
 
 ACCOUNT_BASE = "https://account.guangyapan.com"
 API_BASE = "https://api.guangyapan.com"
@@ -363,7 +358,9 @@ class GuangyaDirect:
 
     # -- API plumbing ------------------------------------------------------
     def _post_api(self, path: str, body: dict | None = None, _retry: bool = True) -> dict:
+        transfer_checkpoint()
         self._ensure_token()
+        transfer_checkpoint()
         r = self.http.post(
             API_BASE + path,
             json=body or {},
@@ -521,66 +518,11 @@ class GuangyaDirect:
     def prepare(self, folder: str) -> str:
         return self._resolve_id(normalize_cloud_path(folder, default="/"), create=True)
 
-    # -- offline download --------------------------------------------------
-    def submit(self, magnet: str, folder: str) -> None:
-        canonical_magnet, _ = normalize_magnet(magnet)
-        parent_id = self._resolve_id(normalize_cloud_path(folder, default="/"), create=True)
-        resolved = self._post_api("/cloudcollection/v1/resolve_res", {"url": canonical_magnet})
-        data = resolved.get("data") or {}
-        bt = data.get("btResInfo") or {}
-        name = str(bt.get("fileName") or "").strip()
-        if not name:
-            m = re.search(r"[?&]dn=([^&]+)", canonical_magnet)
-            name = unquote(m.group(1)).strip() if m else "offline_download"
-        body: dict = {
-            "url": str(data.get("url") or canonical_magnet),
-            "parentId": parent_id,
-            "newName": name,
-        }
-        subfiles = bt.get("subfiles") or []
-        if subfiles:
-            indexes = []
-            for i, f in enumerate(subfiles):
-                idx = f.get("fileIndex") if isinstance(f, dict) else None
-                indexes.append(int(idx) if idx is not None else i)
-            body["fileIndexes"] = indexes
-        try:
-            obj = self._post_api("/cloudcollection/v1/create_task", body)
-        except ValueError as exc:
-            text = str(exc)
-            # Idempotent re-submit: the task/file already exists in the drive.
-            if any(k in text for k in ("已存在", "重复", "exist", "Exist")):
-                return
-            raise
-        if not str((obj.get("data") or {}).get("taskId") or ""):
-            raise ValueError("光鸭离线添加失败：未返回任务 ID，请检查离线配额")
-
-    # -- share transfer ----------------------------------------------------
-    def submit_url(self, url: str, folder: str, name: str = "") -> None:
-        """Offline-download a plain http(s) direct link into ``folder``.
-
-        Live-verified 2026-12-30: resolve_res returns urlResInfo for direct
-        links and create_task downloads them server-side.
-        """
-        parent_id = self._resolve_id(normalize_cloud_path(folder, default="/"), create=True)
-        resolved = self._post_api("/cloudcollection/v1/resolve_res", {"url": url})
-        data = resolved.get("data") or {}
-        info = data.get("urlResInfo") or {}
-        file_name = name or str(info.get("fileName") or "").strip() or "offline_download"
-        body = {"url": str(data.get("url") or url), "parentId": parent_id, "newName": file_name}
-        try:
-            obj = self._post_api("/cloudcollection/v1/create_task", body)
-        except ValueError as exc:
-            text = str(exc)
-            if any(k in text for k in ("已存在", "重复", "exist", "Exist")):
-                return
-            raise
-        if not str((obj.get("data") or {}).get("taskId") or ""):
-            raise ValueError("光鸭直链离线添加失败：未返回任务 ID")
-
     # -- upload (relay) -----------------------------------------------------
     def _post_api_raw(self, path: str, body: dict) -> dict:
+        transfer_checkpoint()
         self._ensure_token()
+        transfer_checkpoint()
         r = self.http.post(
             API_BASE + path,
             json=body,
@@ -609,6 +551,7 @@ class GuangyaDirect:
         md5 = hashlib.md5()
         with open(local_path, "rb") as fh:
             for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                transfer_checkpoint()
                 md5.update(chunk)
         parent_id = self._resolve_id(normalize_cloud_path(folder, default="/"), create=True)
         obj = self._post_api_raw(
@@ -637,6 +580,8 @@ class GuangyaDirect:
         base = endpoint.rstrip("/") + "/" + urlquote(object_path, safe="/")
 
         def oss_request(method, url, body=b"", content_type=""):
+            if method != "DELETE":
+                transfer_checkpoint()
             date = formatdate(usegmt=True)
             headers = {"Date": date, "x-oss-security-token": sts}
             if content_type:
@@ -658,7 +603,7 @@ class GuangyaDirect:
                 hmac.new(sk.encode(), string_to_sign.encode(), hashlib.sha1).digest()
             ).decode()
             headers["Authorization"] = f"OSS {ak}:{sig}"
-            r = httpx.request(method, url, content=body, headers=headers, timeout=120.0, trust_env=False)
+            r = httpx.request(method, url, content=body, headers=headers, timeout=15.0, trust_env=False)
             if r.status_code >= 300:
                 raise ValueError(f"光鸭 OSS 上传失败（HTTP {r.status_code}）：{r.text[:200]}")
             return r
@@ -672,32 +617,40 @@ class GuangyaDirect:
             if not m:
                 raise ValueError("光鸭 OSS 分片初始化失败")
             upload_id = m.group(1)
-            parts = []
-            done = 0
-            with open(local_path, "rb") as fh:
-                part_no = 1
-                while True:
-                    chunk = fh.read(part_size)
-                    if not chunk:
-                        break
-                    r = oss_request(
-                        "PUT",
-                        f"{base}?partNumber={part_no}&uploadId={urlquote(upload_id, safe='')}",
-                        body=chunk,
-                    )
-                    etag = r.headers.get("etag", "").strip()
-                    parts.append((part_no, etag))
-                    done += len(chunk)
-                    if progress:
-                        progress(done, size)
-                    part_no += 1
-            complete = "<CompleteMultipartUpload>" + "".join(
-                f"<Part><PartNumber>{n}</PartNumber><ETag>{e}</ETag></Part>" for n, e in parts
-            ) + "</CompleteMultipartUpload>"
-            oss_request(
-                "POST", f"{base}?uploadId={urlquote(upload_id, safe='')}",
-                body=complete.encode(), content_type="application/xml",
-            )
+            upload_url = f"{base}?uploadId={urlquote(upload_id, safe='')}"
+            try:
+                parts = []
+                done = 0
+                with open(local_path, "rb") as fh:
+                    part_no = 1
+                    while True:
+                        transfer_checkpoint()
+                        chunk = fh.read(part_size)
+                        if not chunk:
+                            break
+                        r = oss_request(
+                            "PUT",
+                            f"{base}?partNumber={part_no}&uploadId={urlquote(upload_id, safe='')}",
+                            body=chunk,
+                        )
+                        etag = r.headers.get("etag", "").strip()
+                        parts.append((part_no, etag))
+                        done += len(chunk)
+                        if progress:
+                            progress(done, size)
+                        part_no += 1
+                complete = "<CompleteMultipartUpload>" + "".join(
+                    f"<Part><PartNumber>{n}</PartNumber><ETag>{e}</ETag></Part>" for n, e in parts
+                ) + "</CompleteMultipartUpload>"
+                oss_request(
+                    "POST", upload_url,
+                    body=complete.encode(), content_type="application/xml",
+                )
+            except CancelledError:
+                # Abort only this unfinished multipart upload, never a completed object.
+                with contextlib.suppress(Exception):
+                    oss_request("DELETE", upload_url)
+                raise
         if task_id:
             self._wait_upload_task(task_id)
 
@@ -712,11 +665,11 @@ class GuangyaDirect:
                 return
             if obj.get("code") not in (145, 146, 147, 155, 163, 0) and obj.get("msg"):
                 raise ValueError(f"光鸭上传任务失败：{obj.get('msg')}")
-            time.sleep(1.0)
+            transfer_checkpoint(1.0)
         raise ValueError("光鸭上传任务超时")
 
     def submit_share(self, share_url: str, folder: str, password: str = "") -> None:
-        """Save a GuangYaPan share into ``folder`` (instant, no offline quota).
+        """Save a GuangYaPan share into ``folder``.
 
         Protocol (verified against the real drive by the Mediary Scout
         project, 0BSD): get_share_access_token -> get_share_page_files_list
@@ -785,53 +738,9 @@ class GuangyaDirect:
                 return
             if st not in (0, 1):
                 raise ValueError("光鸭分享转存失败：转存任务异常")
-            time.sleep(2)
+            transfer_checkpoint(2)
 
-    def _offline_tasks(self) -> list[dict]:
-        tasks: list[dict] = []
-        cursor = ""
-        for _ in range(10):
-            body: dict = {"pageSize": 100}
-            if cursor:
-                body["cursor"] = cursor
-            obj = self._post_api("/cloudcollection/v1/list_task", body)
-            data = obj.get("data") or {}
-            batch = data.get("list") or []
-            tasks.extend(batch)
-            cursor = str(data.get("cursor") or "")
-            total = int(data.get("total") or 0)
-            if not batch or not cursor or (total and len(tasks) >= total):
-                break
-        return tasks
-
-    @staticmethod
-    def _task_info_hash(task: dict) -> str:
-        for key in ("infoHash", "info_hash", "hash"):
-            val = str(task.get(key) or "").strip().lower()
-            if re.fullmatch(r"[a-f0-9]{40}", val):
-                return val
-        res = str(task.get("res") or task.get("url") or "")
-        m = re.search(r"btih:([a-fA-F0-9]{40})", res)
-        return m.group(1).lower() if m else ""
-
-    def status(self, info_hash: str, folder: str = "") -> dict:
-        target = (info_hash or "").lower()
-        for t in self._offline_tasks():
-            if self._task_info_hash(t) != target:
-                continue
-            st = int(t.get("status") or 0)
-            pct = float(t.get("progress") or 0)
-            file_id = str(t.get("fileId") or "")
-            # Observed cloudcollection statuses: 2 = finished, -1/3 = failed,
-            # 1 = downloading, anything else = pending. Progress is the
-            # authoritative completion signal when present.
-            if st == 2 or pct >= 100:
-                return {"status": "finished", "progress": 100.0, "file_id": file_id}
-            if st in (-1, 3):
-                return {"status": "error", "progress": pct}
-            if st == 1 or pct > 0:
-                return {"status": "downloading", "progress": pct}
-            return {"status": "pending", "progress": pct}
+    def status(self, folder: str) -> dict:
         if folder and self.media_files(folder):
             return {"status": "finished", "progress": 100.0}
         return {"status": "unknown", "progress": 0.0}

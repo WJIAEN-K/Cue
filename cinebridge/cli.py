@@ -1,7 +1,6 @@
 """The command line is a client of the exact same API as the Web UI."""
 
 import argparse
-import base64
 import contextlib
 import getpass
 import json
@@ -29,18 +28,16 @@ def parser():
     search = sub.add_parser("search", help="搜索用户自己的资源源")
     search.add_argument("query")
     search.add_argument("--json", action="store_true")
-    imp = sub.add_parser("import", help="导入磁力或种子，不自动下载")
+    imp = sub.add_parser("import", help="导入光鸭或夸克分享链接，不自动下载")
     imp.add_argument("--title", required=True)
-    group = imp.add_mutually_exclusive_group(required=True)
-    group.add_argument("--magnet")
-    group.add_argument("--torrent", type=Path)
+    imp.add_argument("--share-url", required=True)
     imp.add_argument("--year", type=int)
     imp.add_argument("--json", action="store_true")
     download = sub.add_parser("download")
     download.add_argument("resource_id")
-    download.add_argument("--to", default="", help="多个 CD2 连接时选择保存位置")
+    download.add_argument("--to", default="", help="多个光鸭连接时选择保存位置")
     download.add_argument("--json", action="store_true")
-    export = sub.add_parser("export", help="把搜索结果导出为逐行磁力链接")
+    export = sub.add_parser("export", help="把搜索结果导出为逐行网盘分享链接")
     export.add_argument("query")
     for action in ("cancel", "retry"):
         cmd = sub.add_parser(action)
@@ -50,13 +47,13 @@ def parser():
             cmd.add_argument(
                 "--confirm-not-submitted",
                 action="store_true",
-                help="已手动确认 CD2 没有此任务，允许重试不确定的提交",
+                help="已手动确认光鸭云盘 没有此任务，允许重试不确定的提交",
             )
     conn = sub.add_parser("connections")
     conn.add_argument("--json", action="store_true")
     conn_sub = conn.add_subparsers(dest="action")
     add = conn_sub.add_parser("add")
-    add.add_argument("--kind", choices=["cd2", "alist", "json", "gateway"], required=True)
+    add.add_argument("--kind", choices=["cd2", "pansou", "json", "gateway"], required=True)
     add.add_argument("--name", required=True)
     add.add_argument("--endpoint", required=True)
     add.add_argument("--root", default="/")
@@ -173,22 +170,11 @@ def main():
                         raise ValueError("部分资源源失败，未导出不完整结果")
                     if len(result["items"]) > 100:
                         raise ValueError("单次最多导出 100 条，请缩小搜索范围")
-                    lines = [
-                        request("/resources/" + r["id"] + "/resolve", {})["magnet"] for r in result["items"]
-                    ]
+                    lines = [r["share_url"] for r in result["items"]]
                     print("\n".join(lines))
                     return
             elif cmd == "import":
-                body = {"title": args.title, "magnet": args.magnet or "", "year": args.year}
-                if args.torrent:
-                    try:
-                        st = args.torrent.stat()
-                        if st.st_size > 8 * 1024 * 1024:
-                            raise ValueError("种子文件超过 8 MiB")
-                        raw_t = args.torrent.read_bytes()
-                    except OSError as exc:
-                        raise ValueError(f"无法读取本地种子文件：{args.torrent}") from exc
-                    body["torrent"] = base64.b64encode(raw_t).decode()
+                body = {"title": args.title, "share_url": args.share_url, "year": args.year}
                 result = request("/import", body)
             elif cmd == "download":
                 result = request("/tasks", {"resource_id": args.resource_id, "downloader_id": args.to})

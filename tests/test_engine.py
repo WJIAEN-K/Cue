@@ -9,12 +9,12 @@ def setup(tmp_path, remote):
     s = Store(tmp_path)
     c = s.save_connection(
         {
-            "name": "CD2",
-            "kind": "cd2",
-            "config": {"url": "http://localhost:19798", "token": "x", "root": "/115/Movies"},
+            "name": "Guangya",
+            "kind": "guangya",
+            "config": {"access_token": "test", "root": "/115/Movies"},
         }
     )
-    t = s.enqueue("Test", "magnet:?xt=urn:btih:" + "ab" * 20, c["id"], "/115/Movies")
+    t = s.enqueue_share("Test", "https://www.guangyapan.com/s/abababab", "", c["id"], "/115/Movies")
     return s, Engine(s, downloader_factory=lambda c: remote), t
 
 
@@ -27,10 +27,10 @@ class Remote:
     def prepare(self, folder):
         pass
 
-    def submit(self, magnet, folder):
+    def submit_share(self, share_url, folder):
         self.submissions += 1
 
-    def status(self, info_hash, folder):
+    def status(self, folder):
         return {"status": self.state, "progress": 50}
 
     def media_files(self, folder):
@@ -58,7 +58,7 @@ def test_ambiguous_submission_never_automatically_resubmits(tmp_path):
         remote.submissions += 1
         raise TimeoutError("potential credential-bearing upstream error")
 
-    remote.submit = uncertain
+    remote.submit_share = uncertain
     remote.state = "unknown"
     s, e, t = setup(tmp_path, remote)
     e.tick()

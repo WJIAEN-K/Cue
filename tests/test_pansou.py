@@ -12,14 +12,13 @@ from cinebridge.connectors import PanSouSource, choose_candidate
 from cinebridge.guangya import GuangyaDirect
 
 SHARE_URL = "https://www.guangyapan.com/s/1947864096514232347_amtV6IXLP9l33m6z?pwd=ab12"
-MAGNET = "magnet:?xt=urn:btih:" + "cd" * 20
 
 
 def _pansou_payload(results):
     return {"code": 0, "message": "success", "data": {"total": len(results), "results": results}}
 
 
-def test_pansou_search_filters_to_magnet_guangya_and_quark_share():
+def test_pansou_search_filters_to_guangya_and_quark_share():
     calls = {"n": 0}
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -32,7 +31,6 @@ def test_pansou_search_filters_to_magnet_guangya_and_quark_share():
             {"title": "恶缘 Karma 2025 全6集 2160p 中字", "channel": "tg1", "links": [
                 {"type": "guangya", "url": SHARE_URL, "password": "ab12"},
                 {"type": "quark", "url": "https://pan.quark.cn/s/xyz"},
-                {"type": "magnet", "url": MAGNET},
                 {"type": "115", "url": "https://115.com/s/abc"},
             ]},
         ]))
@@ -42,12 +40,11 @@ def test_pansou_search_filters_to_magnet_guangya_and_quark_share():
     items = src.search("恶缘")
     assert calls["n"] >= 2  # polled until stable
     formats = sorted(i["format"] for i in items)
-    assert formats == ["magnet", "share", "share"]
+    assert formats == ["share", "share"]
     share = next(i for i in items if i.get("share_brand") == "guangya")
     assert any(i.get("share_brand") == "quark" for i in items)
     assert share["share_url"] == SHARE_URL
     assert share["resolution"] == 2160
-    assert src.resolve(share) == SHARE_URL
 
 
 def test_pansou_zero_hits_and_error_shapes():
@@ -72,9 +69,9 @@ def test_pansou_zero_hits_and_error_shapes():
 
 def test_choose_candidate_prefers_share_at_equal_quality():
     base = {"title": "恶缘", "name": "恶缘 Karma 2025 2160p 中字", "year": 2025, "resolution": 2160}
-    magnet = dict(base, format="magnet", magnet=MAGNET)
-    share = dict(base, format="share", share_url=SHARE_URL)
-    assert choose_candidate("恶缘", 2025, [magnet, share])["format"] == "share"
+    relay = dict(base, format="share", share_brand="quark")
+    share = dict(base, format="share", share_brand="guangya", share_url=SHARE_URL)
+    assert choose_candidate("恶缘", 2025, [relay, share]) == share
 
 
 def test_guangya_submit_share_flow():
@@ -145,7 +142,7 @@ def test_share_task_end_to_end(tmp_path, monkeypatch):
         def submit_share(self, url, folder, password=""):
             assert url == SHARE_URL
 
-        def status(self, info_hash, folder=""):
+        def status(self, folder=""):
             return {"status": "finished", "progress": 100.0}
 
         def media_files(self, folder):
@@ -163,7 +160,7 @@ def test_share_task_end_to_end(tmp_path, monkeypatch):
     assert found["items"][0]["format"] == "share"
     task = client.post("/api/tasks", json={
         "resource_id": found["items"][0]["id"], "downloader_id": conn["id"]}).json()
-    assert task["magnet"] == SHARE_URL
+    assert task["share_url"] == SHARE_URL
     engine.tick()
     engine.tick()
     done = store.task(task["id"])
@@ -175,7 +172,7 @@ def test_house_rules_cn_sub_no_dv_quality_tiers():
     from cinebridge.connectors import choose_candidate as choose
 
     def cand(name, res):
-        return {"title": "沙丘2", "name": name, "year": 2024, "resolution": res, "format": "magnet"}
+        return {"title": "沙丘2", "name": name, "year": 2024, "resolution": res, "format": "share"}
 
     dv = cand("沙丘2.2024.2160p.HDR.DV.中字", 2160)
     no_sub = cand("沙丘2.2024.2160p.HDR.10bit", 2160)
@@ -266,7 +263,7 @@ def test_tmdb_strict_matching_and_folder_suffix(tmp_path):
         "/Mediary Scout/TV/第二个信号 (2026) {tmdb-222}"
 
 
-def test_quark_share_kept_and_ranked_below_magnet():
+def test_quark_share_kept():
     from cinebridge.connectors import PanSouSource, choose_candidate
     from cinebridge.core import parse_quark_share_url
 
@@ -276,12 +273,11 @@ def test_quark_share_kept_and_ranked_below_magnet():
         "title": "夜校女生 2024 1080p 内封简繁",
         "links": [
             {"type": "quark", "url": "https://pan.quark.cn/s/abc123", "password": ""},
-            {"type": "magnet", "url": "magnet:?xt=urn:btih:" + "a" * 40, "password": ""},
         ],
     }])
-    assert {i.get("share_brand") for i in items} == {"quark", None}
+    assert {i.get("share_brand") for i in items} == {"quark"}
     best = choose_candidate("夜校女生", 2024, items)
-    assert best["format"] == "magnet"  # equal quality: magnet before quark relay
+    assert best["share_brand"] == "quark"
 
 
 def test_quark_client_share_chain():

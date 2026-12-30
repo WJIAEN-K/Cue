@@ -1,4 +1,3 @@
-import base64
 import contextlib
 import contextvars
 import hashlib
@@ -16,10 +15,26 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from concurrent.futures import CancelledError
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from cryptography.fernet import Fernet, InvalidToken
+
+# Scoped to one submission or verification pass. Download workers inherit the same signal.
+TRANSFER_CANCEL: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "cue_transfer_cancel", default=None
+)
+
+
+def transfer_checkpoint(delay: float = 0) -> None:
+    signal = TRANSFER_CANCEL.get()
+    if signal is None:
+        if delay:
+            time.sleep(delay)
+    elif signal.is_set() or (delay and signal.wait(delay)):
+        raise CancelledError()
+
 
 VIEWER_IP_CTX: contextvars.ContextVar[str] = contextvars.ContextVar("cue_viewer_ip", default="")
 _TRUSTED_V4_NETS = (
@@ -263,7 +278,7 @@ def parse_guangya_share_url(url: str) -> tuple[str, str] | None:
     return m.group(1), unquote(code)
 
 
-_QUARK_SHARE_RE = re.compile(r"\s*(?:https?://)?pan\.quark\.cn/s/([0-9a-zA-Z]+)(?:[?#]([^#]*))?")
+_QUARK_SHARE_RE = re.compile(r"\s*(?:https?://)?pan\.quark\.cn/s/([0-9a-zA-Z]+)/?(?:[?#]([^#]*))?(?:#.*)?$")
 
 
 def parse_quark_share_url(url: str) -> tuple[str, str] | None:
@@ -277,89 +292,29 @@ def parse_quark_share_url(url: str) -> tuple[str, str] | None:
     return m.group(1), unquote(code)
 
 
-def normalize_magnet(value: str) -> tuple[str, str]:
-    if not isinstance(value, str):
-        raise ValueError("需要有效的 BitTorrent v1 磁力链接")
-    raw = value.strip()
-    if len(raw) > 16384 or raw[:8].lower() != "magnet:?":
-        raise ValueError("需要有效的 BitTorrent v1 磁力链接")
-    q_str = raw[8:]
-    info_hash = ""
-    btih_span: tuple[int, int] | None = None
-    for m in re.finditer(r"(?:^|[&;])([xX][tT])=([^&;]*)", q_str):
-        xt_raw = unquote(m.group(2))
-        if xt_raw.lower().startswith("urn:btih:"):
-            h = xt_raw[9:].strip()
-            if re.fullmatch(r"[a-fA-F0-9]{40}", h):
-                info_hash = h.lower()
-                btih_span = m.span()
-                break
-            if re.fullmatch(r"[a-zA-Z2-7]{32}", h):
-                info_hash = base64.b32decode(h.upper()).hex()
-                btih_span = m.span()
-                break
-    if not info_hash or btih_span is None:
-        raise ValueError("磁力链接缺少有效的 BTIH；暂不支持纯 v2 种子")
-    s_idx, e_idx = btih_span
-    sep = q_str[s_idx] if q_str[s_idx] in ("&", ";") else ""
-    canonical = f"magnet:?{q_str[:s_idx]}{sep}xt=urn:btih:{info_hash}{q_str[e_idx:]}"
-    return canonical, info_hash
+def share_fields(url: str, password: str = "") -> dict:
+    """Normalize supported shares once for search, copying and task deduplication."""
+    if not isinstance(url, str) or len(url) > 4096:
+        raise ValueError("请填写光鸭或夸克分享链接")
+    url = url.strip()
+    parsed = parse_guangya_share_url(url)
+    if parsed:
+        brand, base = "guangya", "https://www.guangyapan.com/s/"
+    else:
+        parsed = parse_quark_share_url(url)
+        if not parsed:
+            raise ValueError("请填写光鸭或夸克分享链接")
+        brand, base = "quark", "https://pan.quark.cn/s/"
+    share_id, code = parsed
+    code = str(password or code).strip()
+    canonical = base + share_id + ("?pwd=" + quote(code, safe="") if code else "")
+    return {
+        "format": "share",
+        "share_brand": brand,
+        "share_url": canonical,
+        "share_key": hashlib.sha1(canonical.encode()).hexdigest(),
+    }
 
-
-def magnet_hash(value):
-    _, h = normalize_magnet(value)
-    return h
-
-
-def torrent_magnet(data):
-    if len(data) > 8 * 1024 * 1024:
-        raise ValueError("种子文件超过 8 MiB")
-    info_span = None
-
-    def parse(pos, depth=0):
-        nonlocal info_span
-        if depth > 64 or pos >= len(data):
-            raise ValueError("无效种子")
-        start = pos
-        kind = data[pos : pos + 1]
-        if kind == b"i":
-            end = data.find(b"e", pos)
-            raw = data[pos + 1 : end]
-            if end < 0 or not re.fullmatch(rb"0|-?[1-9][0-9]*", raw):
-                raise ValueError("无效整数")
-            return int(raw), end + 1
-        if kind in (b"d", b"l"):
-            value = {} if kind == b"d" else []
-            pos += 1
-            while pos < len(data) and data[pos : pos + 1] != b"e":
-                key, pos = parse(pos, depth + 1)
-                if kind == b"d":
-                    if not isinstance(key, bytes) or key in value:
-                        raise ValueError("无效或重复的字典键")
-                    item_start = pos
-                    item, pos = parse(pos, depth + 1)
-                    value[key] = item
-                    if depth == 0 and key == b"info":
-                        info_span = (item_start, pos)
-                else:
-                    value.append(key)
-            if pos >= len(data):
-                raise ValueError("种子数据不完整")
-            return value, pos + 1
-        colon = data.find(b":", pos, pos + 20)
-        if colon < 0 or not re.fullmatch(rb"0|[1-9][0-9]*", data[start:colon]):
-            raise ValueError("无效字符串长度")
-        end = colon + 1 + int(data[start:colon])
-        if end > len(data):
-            raise ValueError("种子数据不完整")
-        return data[colon + 1 : end], end
-
-    value, end = parse(0)
-    if end != len(data) or not isinstance(value, dict) or not isinstance(value.get(b"info"), dict):
-        raise ValueError("缺少 info 字典或有尾随数据")
-    if b"pieces" not in value[b"info"]:
-        raise ValueError("暂不支持纯 v2 种子")
-    return "magnet:?xt=urn:btih:" + hashlib.sha1(data[slice(*info_span)]).hexdigest()
 
 
 def private_file(path, value, validator=None):
@@ -430,7 +385,7 @@ def clean_folder_title(title: str) -> str:
     s = str(title or "").strip()
     if not s:
         return "Untitled"
-    s = re.sub(r"\.(?:torrent|mkv|mp4|avi|iso|ts|m2ts)$", "", s, flags=re.I)
+    s = re.sub(r"\.(?:mkv|mp4|avi|iso|ts|m2ts)$", "", s, flags=re.I)
     s = re.sub(r"^\d{3,6}[\s._-]+(?=[A-Za-z\u4e00-\u9fff\[【])", "", s)
     s = _BRACKET_MOD_RE.sub(" ", s)
     if re.match(r"^[\[【][^\]】]+[\]】]", s):
@@ -485,11 +440,11 @@ class Store:
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS connections(id TEXT PRIMARY KEY, name TEXT NOT NULL,
                   kind TEXT NOT NULL, config TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1);
-                CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, title TEXT NOT NULL, magnet TEXT NOT NULL,
-                  info_hash TEXT NOT NULL, downloader_id TEXT NOT NULL, folder TEXT NOT NULL,
+                CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, title TEXT NOT NULL, share_url TEXT NOT NULL,
+                  share_key TEXT NOT NULL, downloader_id TEXT NOT NULL, folder TEXT NOT NULL,
                   status TEXT NOT NULL DEFAULT 'queued', progress REAL NOT NULL DEFAULT 0,
                   message TEXT NOT NULL DEFAULT '', files TEXT NOT NULL DEFAULT '[]',
-                  created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(info_hash,downloader_id));
+                  created REAL NOT NULL, updated REAL NOT NULL, UNIQUE(share_key,downloader_id));
                 CREATE TABLE IF NOT EXISTS resources(id TEXT PRIMARY KEY, source_id TEXT NOT NULL,
                   title TEXT NOT NULL, data TEXT NOT NULL, created REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS subscriptions(id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -504,15 +459,22 @@ class Store:
                 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created DESC);
                 CREATE INDEX IF NOT EXISTS idx_watchlist_subject ON watchlist(subject_id);
                 """)
+                db.execute("BEGIN IMMEDIATE")
                 columns = {r[1] for r in db.execute("PRAGMA table_info(watchlist)")}
                 if "cover" not in columns:
                     db.execute("ALTER TABLE watchlist ADD COLUMN cover TEXT NOT NULL DEFAULT ''")
-                if "best_magnet" not in columns:
-                    db.execute("ALTER TABLE watchlist ADD COLUMN best_magnet TEXT NOT NULL DEFAULT ''")
-                if "best_name" not in columns:
-                    db.execute("ALTER TABLE watchlist ADD COLUMN best_name TEXT NOT NULL DEFAULT ''")
-                if "best_resolution" not in columns:
-                    db.execute("ALTER TABLE watchlist ADD COLUMN best_resolution INTEGER NOT NULL DEFAULT 0")
+                # Keep old rows for local history, outside the active queue and API.
+                task_columns = {r[1] for r in db.execute("PRAGMA table_info(tasks)")}
+                if "magnet" in task_columns:
+                    with acquire_instance_lock(self.directory / "worker.lock"):
+                        db.execute("ALTER TABLE tasks RENAME COLUMN magnet TO share_url")
+                        db.execute("ALTER TABLE tasks RENAME COLUMN info_hash TO share_key")
+                        db.execute("UPDATE tasks SET status='archived' WHERE share_url NOT LIKE 'https://%'")
+                        db.execute(
+                            "UPDATE watchlist SET task_id=NULL, status='baseline' WHERE status='ready_magnet' "
+                            "OR task_id IN (SELECT id FROM tasks WHERE status='archived')"
+                        )
+                        db.commit()
         except PermissionError as exc:
             raise PermissionError(perm_msg) from exc
         except sqlite3.OperationalError as exc:
@@ -673,7 +635,7 @@ class Store:
 
         cid = obj.get("id") or uuid.uuid4().hex
         kind = obj["kind"]
-        if kind not in ("alist", "json", "cd2", "gateway", "guangya", "pansou"):
+        if kind not in ("json", "cd2", "gateway", "guangya", "pansou"):
             raise ValueError("未知连接类型")
         with self.write_db() as db:
             config = dict(obj.get("config", {}))
@@ -705,7 +667,7 @@ class Store:
                     raise ValueError("连接地址须为 HTTP(S)，凭据请填写在令牌字段")
                 if kind == "gateway" and (url.scheme != "https" or url.query or set(config) - {"url", "token"}):
                     raise ValueError("云端网关须使用 HTTPS，仅填写网关地址和访问令牌")
-                if kind in ("alist", "cd2", "pansou") and url.query:
+                if kind in ("cd2", "pansou") and url.query:
                     raise ValueError("服务地址不能包含查询参数")
                 if kind == "cd2" and "root" in config:
                     config["root"] = normalize_cloud_path(config.get("root"), default="/")
@@ -769,13 +731,15 @@ class Store:
 
     def connections(self, private=False):
         with self.db() as db:
-            rows = db.execute("SELECT * FROM connections ORDER BY rowid").fetchall()
+            rows = db.execute(
+                "SELECT * FROM connections WHERE kind IN ('json','pansou','gateway','guangya','cd2') ORDER BY rowid"
+            ).fetchall()
         return [self._decode_connection(row, private) for row in rows]
 
     def delete_connection(self, cid):
         with self.write_db() as db:
             if db.execute(
-                "SELECT 1 FROM tasks WHERE downloader_id=? AND status NOT IN ('completed','cancelled')",
+                "SELECT 1 FROM tasks WHERE downloader_id=? AND status NOT IN ('completed','cancelled','archived')",
                 (cid,),
             ).fetchone():
                 raise ValueError("连接仍有关联任务，请先处理任务")
@@ -832,76 +796,32 @@ class Store:
             folder += f"/Season {season:02d}"
         return folder
 
-    def enqueue(self, title, magnet, downloader_id, root, year=None, name="", tmdb_id=None):
-        canonical_magnet, h = normalize_magnet(magnet)
-        if not isinstance(root, str) or not root.startswith("/") or ".." in root.split("/") or "\\" in root:
-            raise ValueError("目标目录须为绝对云盘路径")
-        folder = self.media_folder(root, title, year=year, name=name, tmdb_id=tmdb_id)
-        now = time.time()
-        with self.write_db() as db:
-            existing = db.execute(
-                "SELECT id, status FROM tasks WHERE info_hash=? AND downloader_id=?", (h, downloader_id)
-            ).fetchone()
-            if existing:
-                tid, old_status = existing[0], existing[1]
-                if old_status in ("cancelled", "failed"):
-                    db.execute(
-                        "UPDATE tasks SET title=?,magnet=?,folder=?,status='queued',progress=0,message='已重新提交',updated=? WHERE id=?",
-                        (title[:200], canonical_magnet, folder, now, tid),
-                    )
-            else:
-                tid = uuid.uuid4().hex
-                db.execute(
-                    "INSERT INTO tasks(id,title,magnet,info_hash,downloader_id,folder,created,updated) "
-                    "VALUES (?,?,?,?,?,?,?,?)",
-                    (tid, title[:200], canonical_magnet, h, downloader_id, folder, now, now),
-                )
-            saved = db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
-        return self._decode_task(saved)
-
     def enqueue_share(self, title, share_url, password, downloader_id, root, year=None, name="", tmdb_id=None):
-        """Enqueue a GuangYaPan share-transfer task.
-
-        The share URL (with extract code folded into ?pwd=) rides in the
-        magnet column; info_hash is a stable sha1 of it for dedup/folder
-        naming, mirroring magnet tasks.
-        """
-        parsed = parse_guangya_share_url(share_url)
-        if parsed:
-            share_id, code = parsed
-            code = (password or code or "").strip()
-            canonical = f"https://www.guangyapan.com/s/{share_id}" + (f"?pwd={code}" if code else "")
-        else:
-            parsed = parse_quark_share_url(share_url)
-            if not parsed:
-                raise ValueError("不是有效的光鸭/夸克分享链接")
-            share_id, code = parsed
-            code = (password or code or "").strip()
-            canonical = f"https://pan.quark.cn/s/{share_id}" + (f"?pwd={code}" if code else "")
-        h = hashlib.sha1(canonical.encode()).hexdigest()
+        fields = share_fields(share_url, password)
+        canonical, h = fields["share_url"], fields["share_key"]
         if not isinstance(root, str) or not root.startswith("/") or ".." in root.split("/") or "\\" in root:
             raise ValueError("目标目录须为绝对云盘路径")
         folder = self.media_folder(root, title, year=year, name=name, tmdb_id=tmdb_id)
         now = time.time()
         with self.write_db() as db:
             existing = db.execute(
-                "SELECT id, status FROM tasks WHERE info_hash=? AND downloader_id=?", (h, downloader_id)
+                "SELECT id, status FROM tasks WHERE share_key=? AND downloader_id=?", (h, downloader_id)
             ).fetchone()
             if existing:
                 tid, old_status = existing[0], existing[1]
                 if old_status in ("cancelled", "failed"):
                     db.execute(
-                        "UPDATE tasks SET title=?,magnet=?,folder=?,status='queued',progress=0,message='已重新提交',updated=? WHERE id=?",
+                        "UPDATE tasks SET title=?,share_url=?,folder=?,status='queued',progress=0,message='已重新提交',updated=? WHERE id=?",
                         (title[:200], canonical, folder, now, tid),
                     )
             else:
                 tid = uuid.uuid4().hex
                 db.execute(
-                    "INSERT INTO tasks(id,title,magnet,info_hash,downloader_id,folder,created,updated) "
+                    "INSERT INTO tasks(id,title,share_url,share_key,downloader_id,folder,created,updated) "
                     "VALUES (?,?,?,?,?,?,?,?)",
                     (tid, title[:200], canonical, h, downloader_id, folder, now, now),
                 )
-            saved = db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+            saved = db.execute("SELECT * FROM tasks WHERE status!='archived' AND id=?", (tid,)).fetchone()
         return self._decode_task(saved)
 
     def delete_task(self, tid):
@@ -919,11 +839,24 @@ class Store:
             )
             db.execute("DELETE FROM tasks WHERE id=?", (tid,))
 
-    def release_watchlist_task(self, tid, next_status="baseline"):
+    def cancel_task(self, tid):
+        """Cancel and detach the subscription atomically, without rescheduling it."""
         with self.write_db() as db:
+            row = db.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()
+            if not row:
+                raise ValueError("任务不存在")
+            if row[0] == "cancelled":
+                return
+            if row[0] not in ("queued", "submitting", "submitted", "downloading", "downloaded"):
+                raise ValueError("任务已结束或需核对，无法取消")
+            message = "已取消排队" if row[0] == "queued" else "已取消本地任务，网盘已接收的操作可能继续"
             db.execute(
-                "UPDATE watchlist SET task_id=NULL, status=? WHERE task_id=? AND status='queued'",
-                (next_status, tid),
+                "UPDATE tasks SET status='cancelled', message=?, updated=? WHERE id=?",
+                (message, time.time(), tid),
+            )
+            db.execute(
+                "UPDATE watchlist SET task_id=NULL, status='baseline' WHERE task_id=? AND status='queued'",
+                (tid,),
             )
 
     def unbind_guangya(self):
@@ -936,7 +869,7 @@ class Store:
                 active_tids = [
                     r[0]
                     for r in db.execute(
-                        "SELECT id FROM tasks WHERE downloader_id=? AND status NOT IN ('completed','cancelled')",
+                        "SELECT id FROM tasks WHERE downloader_id=? AND status NOT IN ('completed','cancelled','archived')",
                         (cid,),
                     ).fetchall()
                 ]
@@ -947,25 +880,18 @@ class Store:
                     )
                 db.execute(
                     "UPDATE tasks SET status='cancelled',message='已解绑光鸭云盘连接',updated=? "
-                    "WHERE downloader_id=? AND status NOT IN ('completed','cancelled')",
+                    "WHERE downloader_id=? AND status NOT IN ('completed','cancelled','archived')",
                     (now, cid),
                 )
                 db.execute("DELETE FROM connections WHERE id=?", (cid,))
-            fallback_row = db.execute(
-                "SELECT id FROM connections WHERE kind IN ('guangya','cd2') AND enabled=1 ORDER BY rowid LIMIT 1"
-            ).fetchone()
-            fallback_drive_id = fallback_row[0] if fallback_row else ""
             for (raw_sub,) in db.execute("SELECT data FROM subscriptions ORDER BY rowid").fetchall():
                 try:
                     sub = json.loads(raw_sub)
                 except ValueError:
                     continue
-                if sub.get("downloader_id") in guangya_ids or (not fallback_drive_id and sub.get("auto_download")):
-                    if fallback_drive_id and sub.get("auto_download"):
-                        sub["downloader_id"] = fallback_drive_id
-                    else:
-                        sub["auto_download"] = False
-                        sub["downloader_id"] = ""
+                if sub.get("downloader_id") in guangya_ids or sub.get("auto_download"):
+                    sub["auto_download"] = False
+                    sub["downloader_id"] = ""
                     db.execute("UPDATE subscriptions SET data=? WHERE id=?", (json.dumps(sub), sub["id"]))
         return guangya_ids
 
@@ -981,12 +907,12 @@ class Store:
 
     def task(self, tid):
         with self.db() as db:
-            row = db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+            row = db.execute("SELECT * FROM tasks WHERE status!='archived' AND id=?", (tid,)).fetchone()
         return self._decode_task(row) if row else None
 
     def tasks(self):
         with self.db() as db:
-            rows = db.execute("SELECT * FROM tasks ORDER BY created DESC").fetchall()
+            rows = db.execute("SELECT * FROM tasks WHERE status!='archived' ORDER BY created DESC").fetchall()
         return [self._decode_task(row) for row in rows]
 
     def update_task(self, tid, **fields):
@@ -1008,7 +934,7 @@ class Store:
             if not row:
                 return None
             db.execute("UPDATE tasks SET status='submitting',updated=? WHERE id=?", (time.time(), row[0]))
-            claimed = db.execute("SELECT * FROM tasks WHERE id=?", (row[0],)).fetchone()
+            claimed = db.execute("SELECT * FROM tasks WHERE status!='archived' AND id=?", (row[0],)).fetchone()
         return self._decode_task(claimed) if claimed else None
 
     def recover(self):
@@ -1020,13 +946,9 @@ class Store:
     @staticmethod
     def _prepare_resource(item, source_id, now):
         value = dict(item, source_id=source_id)
-        raw_mag = value.get("magnet")
-        if isinstance(raw_mag, str) and raw_mag.strip()[:8].lower() == "magnet:?":
-            with contextlib.suppress(ValueError):
-                norm_mag, h = normalize_magnet(raw_mag)
-                value["magnet"] = norm_mag
-                value["info_hash"] = h
-        rid = hashlib.sha256((source_id + "\n" + json.dumps(item, sort_keys=True)).encode()).hexdigest()[:24]
+        value.update(share_fields(item.get("share_url"), item.get("share_password")))
+        value.pop("share_password", None)
+        rid = hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:24]
         value["id"] = rid
         return value, (rid, source_id, item["title"], json.dumps(value), now)
 
@@ -1094,34 +1016,6 @@ class Store:
             self._last_resource_cleanup = now
             return cur.rowcount
 
-    def update_resource_magnet(self, rid, magnet):
-        norm_mag, h = normalize_magnet(magnet)
-        if self.demo_mode:
-            with self._demo_lock:
-                entry = self._demo_resources.get(rid)
-                if not entry:
-                    return None
-                entry["magnet"] = norm_mag
-                entry["info_hash"] = h
-                self._demo_resources.move_to_end(rid)
-                out = dict(entry)
-                out.pop("_created", None)
-                return out
-        with self.write_db() as db:
-            row = db.execute("SELECT data FROM resources WHERE id=?", (rid,)).fetchone()
-            if not row:
-                return None
-            try:
-                value = json.loads(row[0])
-            except ValueError:
-                return None
-            if value.get("magnet") == norm_mag and value.get("info_hash") == h:
-                return value
-            value["magnet"] = norm_mag
-            value["info_hash"] = h
-            db.execute("UPDATE resources SET data=? WHERE id=?", (json.dumps(value), rid))
-            return value
-
     def resource(self, rid):
         if self.demo_mode:
             with self._demo_lock:
@@ -1136,9 +1030,12 @@ class Store:
         if not row:
             return None
         try:
-            return json.loads(row[0])
+            item = json.loads(row[0])
+            if isinstance(item, dict) and item.get("format") == "share":
+                return item
         except ValueError:
-            return None
+            pass
+        return None
 
     def imported_resources(self, query):
         needle = query.casefold()
@@ -1163,6 +1060,12 @@ class Store:
                         candidates.append(obj)
         out = []
         for obj in candidates:
+            if obj.get("format") != "share":
+                continue
+            try:
+                obj.update(share_fields(obj.get("share_url"), obj.pop("share_password", "")))
+            except ValueError:
+                continue
             title = str(obj.get("title") or "")
             raw_title = str(obj.get("raw_title") or "")
             hay = f"{title} {raw_title}".casefold()
@@ -1223,21 +1126,25 @@ class Store:
             ).fetchone()
         return row[0] if row else ""
 
+    _WATCHLIST_SELECT = (
+        "SELECT id, subscription_id, subject_id, title, year, status, task_id, last_search, cover FROM watchlist"
+    )
+
     def watchlist(self):
         with self.db() as db:
-            return [dict(r) for r in db.execute("SELECT * FROM watchlist ORDER BY rowid DESC")]
+            return [dict(r) for r in db.execute(self._WATCHLIST_SELECT + " ORDER BY rowid DESC")]
 
     def watchlist_item(self, wid):
         with self.db() as db:
-            row = db.execute("SELECT * FROM watchlist WHERE id=?", (wid,)).fetchone()
+            row = db.execute(self._WATCHLIST_SELECT + " WHERE id=?", (wid,)).fetchone()
             return dict(row) if row else None
 
     def watch_item(self, wid):
         with self.write_db() as db:
-            row = db.execute("SELECT * FROM watchlist WHERE id=?", (wid,)).fetchone()
+            row = db.execute(self._WATCHLIST_SELECT + " WHERE id=?", (wid,)).fetchone()
             if not row:
                 raise ValueError("想看条目不存在")
-            can_reset = row["status"] in ("baseline", "needs_review", "waiting", "ready_magnet")
+            can_reset = row["status"] in ("baseline", "needs_review", "waiting")
             if not can_reset and row["status"] == "queued":
                 tid = row["task_id"]
                 t_row = (
@@ -1251,7 +1158,7 @@ class Store:
                     can_reset = True
             if can_reset:
                 db.execute("UPDATE watchlist SET status='waiting', task_id=NULL, last_search=0 WHERE id=?", (wid,))
-            updated = db.execute("SELECT * FROM watchlist WHERE id=?", (wid,)).fetchone()
+            updated = db.execute(self._WATCHLIST_SELECT + " WHERE id=?", (wid,)).fetchone()
             return dict(updated)
 
     def watch_all_baseline(self):

@@ -9,8 +9,6 @@ import pytest
 
 from cinebridge.guangya import GuangyaAuthError, GuangyaDirect, qr_poll, qr_start
 
-MAGNET = "magnet:?xt=urn:btih:" + "ab" * 20 + "&dn=Film.2024.2160p"
-
 
 def test_qr_start_and_poll_states():
     seen = []
@@ -94,28 +92,7 @@ def test_refresh_failure_is_auth_error():
         adapter.ls("/")
 
 
-def test_submit_quota_error_surfaces_and_status_mapping():
-    def handler(req: httpx.Request) -> httpx.Response:
-        url = str(req.url)
-        body = json.loads(req.content or b"{}")
-        if "get_file_list" in url:
-            return httpx.Response(200, json={"code": 0, "msg": "success",
-                "data": {"total": 1, "list": [
-                    {"fileName": "Cue影音", "fileId": "9", "fileSize": 0, "resType": 2}]}})
-        if "resolve_res" in url:
-            return httpx.Response(200, json={"code": 0, "msg": "success", "data": {
-                "url": body["url"], "btResInfo": {"fileName": "Film", "subfiles": []}}})
-        if "create_task" in url:
-            return httpx.Response(200, json={"code": 1, "msg": "今日云添加次数已达上限", "data": {}})
-        if "list_task" in url:
-            return httpx.Response(200, json={"code": 0, "msg": "success", "data": {
-                "total": 1, "cursor": "", "list": [{
-                    "taskId": "t", "status": 1, "progress": 37, "res": MAGNET}]}})
-        raise AssertionError(url)
-
-    http = httpx.Client(transport=httpx.MockTransport(handler))
-    adapter = GuangyaDirect({"access_token": "tok"}, http=http)
-    with pytest.raises(ValueError, match="云添加次数"):
-        adapter.submit(MAGNET, "/Cue影音")
-    st = adapter.status("ab" * 20, "/Cue影音")
-    assert st == {"status": "downloading", "progress": 37.0}
+def test_submit_rejects_invalid_share():
+    adapter = GuangyaDirect({"access_token": "tok"})
+    with pytest.raises(ValueError):
+        adapter.submit_share("https://example.org/s/other", "/Cue影音")

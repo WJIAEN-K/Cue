@@ -1,4 +1,3 @@
-import base64
 import contextlib
 import hmac
 import os
@@ -45,13 +44,11 @@ from .core import (
     is_safe_user_error,
     is_trusted_proxy_ip,
     is_usable_lan_host,
-    magnet_hash,
     normalize_cloud_path,
-    normalize_magnet,
     parse_host_header,
-    torrent_magnet,
+    share_fields,
 )
-from .engine import DEFAULT_PUBLIC_GATEWAY, DRIVE_KINDS, Engine
+from .engine import DEFAULT_PUBLIC_GATEWAY, DRIVE_KINDS, SOURCE_KINDS, Engine
 from .guangya import GuangyaDirect, qr_poll, qr_start
 
 
@@ -343,7 +340,7 @@ def extract_shortcut_candidates(query: str = "", text: str = "") -> list[str]:
             return
         if any(
             bad in s
-            for bad in ("http://", "https://", "magnet:?", "豆瓣评分", "人评价", "快捷指令", "截屏", "识别")
+            for bad in ("http://", "https://", "豆瓣评分", "人评价", "快捷指令", "截屏", "识别")
         ):
             return
         k = s.casefold()
@@ -389,13 +386,13 @@ class Model(BaseModel):
 class Connection(Model):
     id: str | None = None
     name: str = Field(min_length=1, max_length=100)
-    kind: Literal["alist", "json", "cd2", "gateway", "guangya", "pansou"]
+    kind: Literal["json", "cd2", "gateway", "guangya", "pansou"]
     config: dict[str, str]
     enabled: bool = True
 
 
 class CueModeBody(Model):
-    mode: Literal["guangya", "magnet"]
+    mode: Literal["guangya"]
     setup_done: bool = True
 
 
@@ -433,8 +430,7 @@ class ShortcutBody(BaseModel):
 
 class Import(Model):
     title: str = Field(min_length=1, max_length=200)
-    magnet: str = Field(default="", max_length=16384)
-    torrent: str = Field(default="", max_length=12 * 1024 * 1024)
+    share_url: str = Field(min_length=1, max_length=4096)
     year: int | None = Field(default=None, ge=1880, le=2200)
 
 
@@ -493,14 +489,12 @@ def create_app(
     )
     # Optional zero-config bootstrap from environment variables for Docker / fnOS deployments.
     env_src_url = (os.environ.get("CUE_SOURCE_URL") or "").strip()
-    if not is_demo and env_src_url and not [c for c in store.connections() if c["kind"] not in DRIVE_KINDS]:
+    if not is_demo and env_src_url and not [c for c in store.connections() if c["kind"] in SOURCE_KINDS]:
         env_kind = (os.environ.get("CUE_SOURCE_KIND") or "gateway").strip().lower()
-        if env_kind in ("gateway", "alist", "json"):
+        if env_kind in SOURCE_KINDS:
             cfg = {"url": env_src_url}
             if os.environ.get("CUE_SOURCE_TOKEN"):
                 cfg["token"] = os.environ["CUE_SOURCE_TOKEN"].strip()
-            if env_kind == "alist":
-                cfg["root"] = os.environ.get("CUE_SOURCE_ROOT", "/").strip() or "/"
             try:
                 store.save_connection({"id": "env-source", "name": "默认片源", "kind": env_kind, "config": cfg, "enabled": True})
             except Exception:
@@ -523,7 +517,7 @@ def create_app(
     def _guard_demo():
         if is_demo:
             raise DemoModeBlocked(
-                "当前为在线体验站（可直接搜片与复制 4K 磁力）；如需绑定私人光鸭云盘与豆瓣自动追更，请一行命令部署到你自己的电脑或飞牛 NAS"
+                "当前为在线体验站（可直接搜片与复制网盘分享链接）；如需绑定私人光鸭云盘与豆瓣自动追更，请一行命令部署到你自己的电脑或飞牛 NAS"
             )
 
     @asynccontextmanager
@@ -932,7 +926,7 @@ def create_app(
             if c["kind"] == "cd2":
                 adapter = CD2(c["config"])
                 entries = adapter.ls(c["config"].get("root", "/"))
-                return {"ok": True, "message": f"目录可读，共 {len(entries)} 个条目；写入能力在下载时验证"}
+                return {"ok": True, "message": f"目录可读，共 {len(entries)} 个条目；仅用于浏览目录"}
             adapter = engine.source(c)
             adapter.search("__cinebridge_connection_test__")
             return {"ok": True, "message": "资源源可访问"}
@@ -955,33 +949,15 @@ def create_app(
     @app.post("/api/import")
     def import_resource(body: Import):
         _guard_demo()
-        if body.torrent:
-            try:
-                magnet = torrent_magnet(base64.b64decode(body.torrent, validate=True))
-            except Exception:
-                raise ValueError("种子文件无效或暂不支持") from None
-        else:
-            magnet, _ = normalize_magnet(body.magnet)
         item = dict(
             parse_release(body.title),
             raw_title=body.title.strip(),
-            magnet=magnet,
             size=0,
-            format="magnet",
+            **share_fields(body.share_url),
         )
         if body.year:
             item["year"] = body.year
         return store.cache_resource(item, "import")
-
-    @app.post("/api/resources/{rid}/resolve")
-    def resolve_resource(rid: str):
-        try:
-            mag = engine.resolve(rid)
-            return {"magnet": mag, "info_hash": magnet_hash(mag)}
-        except Exception as exc:
-            if is_safe_user_error(exc):
-                raise ValueError(str(exc)) from None
-            raise ValueError("资源解析失败，请检查资源源和种子格式") from None
 
     @app.get("/api/tasks")
     def tasks():
@@ -1022,11 +998,10 @@ def create_app(
             ):
                 store.update_task(tid, status="queued", progress=0, message="用户已核对远端无此任务，安排重新提交")
                 woke = True
-            elif action == "cancel" and task["status"] == "queued":
-                store.update_task(tid, status="cancelled", message="已取消本地待提交任务")
-                store.release_watchlist_task(tid)
+            elif action == "cancel":
+                engine.cancel_task(tid)
             else:
-                raise ValueError("当前状态不允许此操作；已提交任务请在光鸭云盘或下载端中处理")
+                raise ValueError("当前状态不允许重试")
             updated = store.task(tid)
         if woke:
             engine.wake()
@@ -1071,7 +1046,7 @@ def create_app(
         with engine.lock:
             if body.auto_download:
                 c = store.connection(body.downloader_id)
-                if not c or c["kind"] not in DRIVE_KINDS or not c["enabled"]:
+                if not c or c["kind"] != "guangya" or not c["enabled"]:
                     raise ValueError("自动下载需要已启用的光鸭云盘连接")
             if body.id:
                 old = store.subscription(body.id)
@@ -1225,9 +1200,7 @@ def create_app(
 
     def _active_drive(conns_list=None):
         all_conns = conns_list if conns_list is not None else store.connections()
-        conns = [c for c in all_conns if c["kind"] in DRIVE_KINDS and c["enabled"]]
-        guangyas = [c for c in conns if c["kind"] == "guangya"]
-        return guangyas[0] if guangyas else (conns[0] if conns else None)
+        return next((c for c in all_conns if c["kind"] == "guangya" and c["enabled"]), None)
 
     def _drive_adapter(conn):
         if conn["kind"] == "guangya":
@@ -1304,7 +1277,7 @@ def create_app(
                 "lan_url": "",
                 "remote_password_enabled": False,
                 "is_external_request": False,
-                "mode": "magnet",
+                "mode": "demo",
                 "setup_done": True,
                 "has_guangya": False,
                 "has_source": has_source,
@@ -1317,15 +1290,10 @@ def create_app(
                 "worker": {"enabled": False, "last_tick": 0, "message": ""},
             }
         conns = store.connections()
-        sources = [c for c in conns if c["kind"] not in DRIVE_KINDS and c["enabled"]]
+        sources = [c for c in conns if c["kind"] in SOURCE_KINDS and c["enabled"]]
         drive = _active_drive(conns)
         subs = store.subscriptions()
-        mode = store.get_setting("mode", "")
-        if mode == "115":  # legacy setting from the 115 build
-            mode = "guangya"
-        if not mode:
-            mode = "guangya" if drive else ""
-        setup_done = store.get_setting("setup_done", "") == "1" or bool(drive) or mode == "magnet"
+        setup_done = store.get_setting("setup_done", "") == "1" or bool(drive)
         wl = []
         for row in store.watchlist():
             cover = row.pop("cover", "")
@@ -1346,7 +1314,7 @@ def create_app(
             "patrol_last": float(store.get_setting("patrol_last", "0") or 0),
             "patrol_report": store.get_setting("patrol_report", ""),
             "is_external_request": _is_external,
-            "mode": mode or ("guangya" if drive else "magnet"),
+            "mode": "guangya" if drive else "unbound",
             "setup_done": setup_done,
             "has_guangya": bool(drive),
             "has_source": has_source,
@@ -1502,23 +1470,14 @@ def create_app(
     @app.post("/api/cue/mode")
     def cue_set_mode(body: CueModeBody, request: Request):
         _guard_demo()
-        promote_drive_id = ""
         with engine.lock:
-            store.set_setting("mode", body.mode)
             if body.setup_done:
                 store.set_setting("setup_done", "1")
             drive = _active_drive()
-            for old_sub in store.subscriptions():
-                sub = dict(old_sub)
-                if body.mode == "guangya" and drive:
-                    sub["auto_download"] = True
-                    sub["downloader_id"] = drive["id"]
-                    promote_drive_id = drive["id"]
-                elif body.mode == "magnet":
-                    sub["auto_download"] = False
-                store.save_subscription(sub)
-        if promote_drive_id:
-            engine.promote_ready_magnets_to_drive(promote_drive_id)
+            if drive:
+                for sub in store.subscriptions():
+                    store.save_subscription({**sub, "auto_download": True, "downloader_id": drive["id"]})
+        if drive:
             engine.trigger_search_async()
         return cue_state(request)
 
@@ -1528,11 +1487,7 @@ def create_app(
         uid = extract_douban_user_id(body.input)
         with engine.lock:
             drive = _active_drive()
-            mode = store.get_setting("mode", "")
-            if mode == "115":
-                mode = "guangya"
-            mode = mode or ("guangya" if drive else "magnet")
-            auto_dl = bool(drive) and mode == "guangya"
+            auto_dl = bool(drive)
             subs = store.subscriptions()
             if subs and subs[0]["user_id"] == uid:
                 sub = store.save_subscription(
@@ -1580,9 +1535,7 @@ def create_app(
     def cue_unbind_guangya(request: Request):
         _guard_demo()
         with engine.lock:
-            store.unbind_guangya()
-            if not _active_drive():
-                store.set_setting("mode", "magnet")
+            engine.unbind_guangya()
         return cue_state(request)
 
     # Device-code QR sessions live only in memory; the device_code itself
@@ -1671,7 +1624,6 @@ def create_app(
                     "enabled": True,
                 }
             )
-            store.set_setting("mode", "guangya")
             store.set_setting("setup_done", "1")
             subs = store.subscriptions()
             has_sub = bool(subs)
@@ -1681,7 +1633,6 @@ def create_app(
                 sub["downloader_id"] = cid
                 store.save_subscription(sub)
         if has_sub:
-            engine.promote_ready_magnets_to_drive(cid)
             engine.trigger_search_async()
         return {"state": "confirmed", "account": res["account"], "connection": conn}
 
@@ -1821,16 +1772,13 @@ def create_app(
             res_num = int(chosen.get("resolution") or 0)
             res_label = "4K UHD" if res_num >= 2160 else (f"{res_num}P" if res_num >= 720 else "高清")
             drive = None if is_demo else _active_drive()
-            saved_mode = "" if is_demo else store.get_setting("mode", "")
-            mode = "magnet" if is_demo else ((saved_mode if saved_mode != "115" else "guangya") or ("guangya" if drive else "magnet"))
-
-            if not is_demo and auto_enq and mode == "guangya" and drive:
+            if auto_enq and drive:
                 try:
                     task = engine.enqueue_resource(chosen["id"], drive["id"])
                     engine.wake()
                 except Exception as exc:
-                    return _err_out(str(exc) if is_safe_user_error(exc) else "提交光鸭离线任务失败")
-                msg = f"已自动入库光鸭云盘：《{clean_title}》（{res_label}）"
+                    return _err_out(str(exc) if is_safe_user_error(exc) else "提交光鸭转存任务失败")
+                msg = f"已提交光鸭转存：《{clean_title}》（{res_label}）"
                 if as_text:
                     return Response(msg, media_type="text/plain; charset=utf-8")
                 return {
@@ -1840,29 +1788,24 @@ def create_app(
                     "title": clean_title,
                     "resource_name": chosen.get("name") or clean_title,
                     "resolution": res_num,
-                    "magnet": task["magnet"],
                     "task_id": task["id"],
                     "message": msg,
                 }
 
-            try:
-                mag = chosen.get("magnet") or engine.resolve(chosen["id"])
-            except Exception as exc:
-                return _err_out(str(exc) if is_safe_user_error(exc) else "提取高清磁力链失败")
-            if not is_demo and auto_enq and saved_mode in ("115", "guangya") and not drive:
-                msg = f"尚未连接光鸭云盘，已改为提取《{clean_title}》（{res_label}）高清磁力链"
-            else:
-                msg = f"已找到《{clean_title}》（{res_label}）高清磁力链"
+            share_url = chosen["share_url"]
+            msg = f"已找到《{clean_title}》（{res_label}）的网盘分享"
+            if auto_enq and not is_demo:
+                msg = "尚未连接光鸭云盘，" + msg
             if as_text:
-                return Response(f"{msg}\n{mag}", media_type="text/plain; charset=utf-8")
+                return Response(f"{msg}\n{share_url}", media_type="text/plain; charset=utf-8")
             return {
                 "ok": True,
-                "action": "magnet",
+                "action": "share",
                 "query": matched_query,
                 "title": clean_title,
                 "resource_name": chosen.get("name") or clean_title,
                 "resolution": res_num,
-                "magnet": mag,
+                "share_url": share_url,
                 "message": msg,
             }
 
@@ -1885,7 +1828,7 @@ def create_app(
                 "app": "Cue",
                 "version": __version__,
                 "demo_mode": True,
-                "mode": "magnet",
+                "mode": "demo",
                 "connections": [],
                 "subscriptions": 0,
                 "tasks_summary": {},
@@ -1896,7 +1839,7 @@ def create_app(
         return {
             "app": "Cue",
             "version": __version__,
-            "mode": store.get_setting("mode", ""),
+            "mode": "guangya" if _active_drive(conns) else "unbound",
             "connections": [
                 {
                     "kind": c["kind"],

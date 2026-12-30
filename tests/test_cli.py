@@ -32,11 +32,13 @@ def test_cli_calls_same_server_and_exports_json(tmp_path):
         )
 
     try:
-        r = run("import", "--title", "Public Test", "--magnet", "magnet:?xt=urn:btih:" + "ab" * 20)
+        r = run("import", "--title", "Public Test", "--share-url", "https://www.guangyapan.com/s/abababab")
         assert r.returncode == 0, r.stderr
         r = run("search", "Public", "--json")
         assert r.returncode == 0 and "Public Test" in r.stdout
         assert app.state.store.token not in r.stdout
+        r = run("export", "Public")
+        assert r.returncode == 0 and r.stdout.strip() == "https://www.guangyapan.com/s/abababab"
         r = run("tasks", "--json")
         assert r.returncode == 0 and r.stdout.strip() == "[]"
         import json
