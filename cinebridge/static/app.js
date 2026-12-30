@@ -942,6 +942,10 @@
       const bBad = (dv.test(b.name || "") ? 2 : 0) + (cnSub.test(b.name || "") ? 0 : 1);
       if (aBad !== bBad) return aBad - bBad;
 
+      // 合规且相关性相当时，优先展示可直接转存的光鸭分享。
+      const directDiff = Number(b.share_brand === "guangya") - Number(a.share_brand === "guangya");
+      if (directDiff) return directDiff;
+
       // 4) 画质档位：4K HDR 10bit > 4K HDR > 4K > 1080p
       const tier = (it) => {
         const r = effectiveResolution(it);
@@ -1276,7 +1280,7 @@
       .join("|");
     const srcs = (data.sources || []).map((s) => `${s.id}:${s.enabled}`).join(",");
     const remoteFlag = `${Boolean(data.remote_password_enabled)}:${Boolean(data.is_external_request)}:${data.lan_url || ""}`;
-    return `${data.mode}|${data.has_source}|${data.setup_done}|${remoteFlag}|${drive}|${douban}|${srcs}|${tasks}|${wl}`;
+    return `${data.mode}|${data.local_relay_enabled}|${data.has_source}|${data.setup_done}|${remoteFlag}|${drive}|${douban}|${srcs}|${tasks}|${wl}`;
   }
 
   /* ---------- 数据源构建（4K 精选 & 我的片单） ---------- */
@@ -2520,7 +2524,10 @@
         for (const tg of featTags) {
           badges.push(`<span class="badge ${tg.cls ? esc(tg.cls) : ""}">${esc(tg.text)}</span>`);
         }
-        badges.push(`<span class="badge ok">${it.share_brand === "quark" ? "夸克分享 · 中转" : "光鸭分享 · 转存"}</span>`);
+        const isQuark = it.share_brand === "quark";
+        const relay = state.data?.local_relay_enabled;
+        const route = relay === undefined ? "夸克分享" : relay ? "夸克 · 秒传优先" : "夸克 · 仅秒传";
+        badges.push(`<span class="badge ok">${isQuark ? route : "光鸭 · 直接转存"}</span>`);
         if (sz) badges.push(`<span class="num">${esc(sz)}</span>`);
         if (it.year) badges.push(`<span class="num">${esc(it.year)}</span>`);
 
@@ -2536,8 +2543,10 @@
         } else if (isActive) {
           const pct = matchedTask.status === "downloading" ? ` ${Math.round(matchedTask.progress || 0)}%` : "";
           primaryBtn = `<span class="badge blue num">正在存光鸭${pct}</span>`;
+        } else if (isQuark && relay === undefined && hasGuangya) {
+          primaryBtn = `<span class="badge warn">重启 Cue 后启用秒传</span>`;
         } else if (hasGuangya) {
-          primaryBtn = `<button type="button" class="primary btn-sm" data-action="save-guangya" data-rid="${esc(it.id)}">转存光鸭</button>`;
+          primaryBtn = `<button type="button" class="primary btn-sm" data-action="save-guangya" data-rid="${esc(it.id)}">${isQuark && !relay ? "尝试秒传" : "转存光鸭"}</button>`;
         } else {
           primaryBtn = `<button type="button" class="primary btn-sm" data-action="open-guangya-bind">连接光鸭云盘</button>`;
         }
@@ -2729,6 +2738,9 @@
 
           if (t.status === "completed") {
             badge = `<span class="badge ok">已入库光鸭</span>`;
+            if (t.message?.startsWith("夸克")) {
+              subInfoHtml = `<span>${esc(t.message)}</span><span>${esc(t.folder)}</span>`;
+            }
             actions = `
               <button type="button" class="text-link muted" data-action="focus-on-stage" data-key="task-${esc(t.id)}" data-clean="${esc(cleanMovieTitle(t.title).toLowerCase())}">舞台定位</button>
               <button type="button" class="text-link muted" data-action="task-delete" data-tid="${esc(t.id)}">移除记录</button>
@@ -3466,6 +3478,21 @@ volumes:
             <h3 class="setting-title">2. 光鸭云盘</h3>
           </div>
           ${modeSection}
+          ${d.local_relay_enabled === undefined
+            ? `<p class="help error">当前后端版本尚未支持夸克秒传。请重启 Cue 后刷新页面。</p>`
+            : `<form id="relay-config-form" class="mode-panel" aria-labelledby="relay-title">
+              <div class="setting-head">
+                <h4 id="relay-title" class="setting-title">夸克转存到光鸭</h4>
+                <span class="badge" id="relay-status" role="status">${d.local_relay_enabled ? "允许本地中转" : "仅秒传"}</span>
+              </div>
+              <p class="help">自动入库优先用光鸭分享。夸克分享会先尝试 MD5 秒传，未命中时再试其他合适的片源。手动点选只尝试所选分享。</p>
+              <label class="toggle-row" for="local-relay-enabled">
+                <input id="local-relay-enabled" type="checkbox" aria-describedby="relay-help" ${d.local_relay_enabled ? "checked" : ""} />
+                允许秒传未命中时使用本地中转
+              </label>
+              <p id="relay-help" class="help">默认关闭。开启后，Cue 可将未命中的文件下载到本机，再上传到光鸭，会占用带宽和临时磁盘空间。</p>
+              <div class="btn-row"><button type="submit" class="ghost btn-sm">保存转存设置</button></div>
+            </form>`}
         </section>
 
         <section class="setting-group" id="ai-settings">
@@ -3602,7 +3629,7 @@ volumes:
 
             <div class="sub-block">
               <h4>夸克网盘（跨盘转存）</h4>
-              <p class="help">${d.has_quark ? "已绑定夸克。搜到夸克源时自动中转到光鸭（本地下载后上传）。" : "绑定后，搜到夸克源可自动转存到光鸭。扫码需 Cue 与手机同网；也可粘贴浏览器里的夸克 Cookie。"}</p>
+              <p class="help">${d.has_quark ? "已绑定夸克。可在上方“光鸭云盘”中设置秒传未命中时是否允许本地中转。" : "绑定后，搜到夸克源可自动转存到光鸭。扫码需 Cue 与手机同网；也可粘贴浏览器里的夸克 Cookie。"}</p>
               <div class="btn-row"><button type="button" class="ghost btn-sm" data-action="quark-qr">${d.has_quark ? "重新扫码绑定" : "夸克扫码绑定"}</button></div>
               <div id="quark-qr-box"></div>
               <form id="quark-cookie-form" class="stack">
@@ -4485,6 +4512,10 @@ volumes:
       if (submitBtn?.disabled) return;
       const title = $("#imp-title").value.trim();
       const share_url = $("#imp-share").value.trim();
+      if (state.data?.local_relay_enabled === undefined && /pan\.quark\.cn/i.test(share_url)) {
+        showToast("请重启 Cue 后再导入夸克分享");
+        return;
+      }
       if (submitBtn) submitBtn.disabled = true;
       try {
         const item = await api("/api/import", { method: "POST", body: { title, share_url } });
@@ -4501,6 +4532,24 @@ volumes:
         showToast(sanitizeUserErrorMessage(err, "提交失败"));
       } finally {
         if (submitBtn?.isConnected) submitBtn.disabled = false;
+      }
+    } else if (form.id === "relay-config-form") {
+      e.preventDefault();
+      const input = $("#local-relay-enabled", form);
+      const submitBtn = form.querySelector('[type="submit"]');
+      if (submitBtn.disabled) return;
+      input.disabled = submitBtn.disabled = true;
+      try {
+        const res = await api("/api/cue/local-relay", { method: "POST", body: { enabled: input.checked } });
+        state.data.local_relay_enabled = res.local_relay_enabled;
+        $("#relay-status", form).textContent = res.local_relay_enabled ? "允许本地中转" : "仅秒传";
+        showToast(res.local_relay_enabled ? "已允许本地中转" : "已关闭本地中转，夸克仅尝试秒传");
+        refreshLiveSurfaces();
+      } catch (err) {
+        input.checked = Boolean(state.data?.local_relay_enabled);
+        showToast(sanitizeUserErrorMessage(err, "保存转存设置失败"));
+      } finally {
+        input.disabled = submitBtn.disabled = false;
       }
     } else if (form.id === "quark-cookie-form") {
       e.preventDefault();

@@ -1040,7 +1040,12 @@ _10BIT_RE = re.compile(r"(?i)10\s*-?\s*bit|main\s*10")
 
 
 def choose_candidate(title, year, candidates, allow_single_episode: bool = True):
-    """Pick by the house rules: Chinese subtitles are mandatory, Dolby
+    ranked = rank_candidates(title, year, candidates, allow_single_episode)
+    return ranked[0] if ranked else None
+
+
+def rank_candidates(title, year, candidates, allow_single_episode: bool = True):
+    """Rank direct shares first. Chinese subtitles are mandatory, Dolby
     Vision is excluded, and quality tiers run 4K HDR 10bit > 4K HDR >
     4K > 1080p > lower."""
     eligible = []
@@ -1055,8 +1060,6 @@ def choose_candidate(title, year, candidates, allow_single_episode: bool = True)
         if not _CN_SUB_RE.search(name):
             continue
         eligible.append(r)
-    if not eligible:
-        return None
 
     def rank_key(r):
         name = f"{r.get('name', '')} {r.get('title', '')}"
@@ -1074,11 +1077,10 @@ def choose_candidate(title, year, candidates, allow_single_episode: bool = True)
         sz = _extract_size_bytes(r)
         # 单文件 4K 倾向合理高码率体积（4GB~65GB 优先于超大或未知 0 字节）
         reasonable_size = 1 if (4 * 1024**3 <= sz <= 65 * 1024**3) else (0 if sz > 0 else -1)
-        # Prefer direct transfers over cross-drive relay at equal quality.
         source_rank = int(r.get("share_brand") == "guangya")
-        return (not_raw_disc, not_single_ep, tier, exact_year, source_rank, reasonable_size, sz)
+        return (source_rank, not_raw_disc, not_single_ep, tier, exact_year, reasonable_size, sz)
 
-    return max(eligible, key=rank_key)
+    return sorted(eligible, key=rank_key, reverse=True)
 
 
 class DoubanSource:

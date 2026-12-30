@@ -10,7 +10,7 @@ SQLite store + encrypted connections
 Single scheduler / durable task state machine
       |
 Share sources                      Transfer adapters
-PanSou / JSON / gateway / import   Guangya / Quark relay
+PanSou / JSON / gateway / import   Guangya / Quark instant upload
       |
 Public Douban watchlist -> baseline -> incremental watchlist -> search queue
 ```
@@ -34,8 +34,12 @@ are local user data; do not include them in public bug reports without review.
 
 Source adapters implement `search(query) -> list[resource]` and return validated share URLs.
 Guangya uses `prepare(folder)`, `submit_share(share_url, folder)`, `status(folder)`,
-`media_files(folder)` and `close()`. Quark transfers use temporary local storage and
-`upload_file`. The CD2 connection is available for browsing mounted directories.
+`media_files(folder)` and `close()`. Quark transfers fetch MD5 metadata by file ID and size, then
+call `try_instant_upload`. The worker checks the returned task ID for a file ID before
+accepting a hit. Only an explicit `local_relay_enabled` setting permits local staging
+and `upload_file` after misses. Automatic tasks keep their ordered fallback URLs
+encrypted in SQLite. Manual tasks use the selected URL only. CD2 supports browsing
+mounted directories.
 
 Keep private integrations outside the public source repository. Do not load
 arbitrary remote Python code through configuration. New public adapters need

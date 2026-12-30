@@ -12,6 +12,7 @@ a bare fetch may be refused, which callers must surface honestly.
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from urllib.parse import quote, urlsplit
 
@@ -215,6 +216,30 @@ class QuarkClient:
 
         walk("0", 0)
         return out
+
+    def share_md5s(self, pwd_id: str, stoken: str, items: list) -> dict[str, str]:
+        """Fetch metadata only. Never follow a download URL or pair files by list order."""
+        files = {i["fid"]: i for i in items if i.get("fid") and i.get("share_fid_token")}
+        result = {}
+        fids = list(files)
+        for offset in range(0, len(fids), 50):
+            batch = fids[offset:offset + 50]
+            data = self._call(
+                "POST", "/1/clouddrive/file/download", ua=DOWNLOAD_UA,
+                body={"fids": batch, "pwd_id": pwd_id, "stoken": stoken,
+                      "fids_token": [files[fid]["share_fid_token"] for fid in batch]},
+            )
+            for row in data if isinstance(data, list) else [data]:
+                if not isinstance(row, dict) or row.get("fid") not in batch:
+                    continue
+                fid = row["fid"]
+                digest = str(row.get("md5") or "").strip().lower()
+                if not re.fullmatch("[a-f0-9]{32}", digest) or digest == "0" * 32:
+                    continue
+                size = str(row.get("size") or "")
+                if size.isdecimal() and int(size) > 0 and size == str(files[fid].get("size")):
+                    result[fid] = digest
+        return result
 
     def save_share(self, pwd_id: str, stoken: str, items: list, to_pdir_fid: str = "0") -> str:
         data = self._call("POST", "/1/clouddrive/share/sharepage/save", body={

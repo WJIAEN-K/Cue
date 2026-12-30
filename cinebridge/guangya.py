@@ -42,6 +42,10 @@ BROWSER_UA = (
 )
 
 
+class ShareUnavailable(ValueError):
+    """The source is unavailable and no restore request has been issued."""
+
+
 class GuangyaAuthError(ValueError):
     """Raised when the GuangYaPan login token is invalid or expired."""
 
@@ -533,7 +537,49 @@ class GuangyaDirect:
                 "Dt": "4",
             },
         )
+        if r.status_code in (401, 403):
+            raise GuangyaAuthError("光鸭云盘登录已失效或权限不足，请重新扫码绑定")
+        r.raise_for_status()
         return _json_obj(r, "光鸭云盘请求")
+
+    def _start_upload(self, folder: str, name: str, size: int, md5: str) -> dict | None:
+        """This call can create the file. Only a verified hit returns None."""
+        parent_id = self.prepare(folder)
+        obj = self._post_api_raw(
+            "/nd.bizuserres.s/v1/get_res_center_token",
+            {"capacity": 2, "name": name, "parentId": parent_id, "res": {"fileSize": size, "md5": md5}},
+        )
+        data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+        task_id = str(data.get("taskId") or "").strip()
+        code = str(obj["code"]).strip() if obj.get("code") is not None else ""
+        msg = str(obj.get("msg") or "").strip().lower()
+        if code in ("401", "403") or "登录" in msg or "unauthorized" in msg:
+            raise GuangyaAuthError("光鸭云盘登录已失效或权限不足，请重新扫码绑定")
+        if code not in ("", "0", "156"):
+            # Keep server text and temporary credentials out of task messages.
+            suffix = f"（错误码 {code}）" if re.fullmatch(r"-?[0-9]{1,8}", code) else ""
+            raise ValueError(f"光鸭上传请求未获确认{suffix}，请检查空间和网盘任务")
+        if code == "156" or msg in ("秒传成功", "上传已完成", "upload completed", "already uploaded"):
+            if not task_id:
+                raise ValueError("光鸭秒传未返回任务 ID，请核对网盘文件")
+            self._wait_upload_task(task_id)
+            return None
+        # Some successful reservations omit code. Never discard an ambiguous task.
+        if not task_id or (not code and not (data.get("bucketName") and data.get("objectPath"))):
+            raise ValueError("光鸭上传请求未获确认，缺少任务 ID 或上传信息，请核对网盘任务")
+        return data
+
+    def try_instant_upload(self, folder: str, name: str, size: int, md5: str) -> bool:
+        """Try a metadata-only upload without opening a local file or sending any bytes to OSS."""
+        if size <= 0 or not re.fullmatch("[0-9a-fA-F]{32}", md5) or md5 == "0" * 32:
+            return False
+        data = self._start_upload(folder, name, size, md5.lower())
+        if data is None:
+            return True
+        # A miss creates an empty upload task. Release only the reservation we just made.
+        with contextlib.suppress(ValueError, httpx.HTTPError):
+            self._post_api_raw("/nd.bizuserres.s/v1/file/delete_upload_task", {"taskIds": [data["taskId"]]})
+        return False
 
     def upload_file(self, local_path: str, folder: str, name: str = "", progress=None) -> None:
         """Upload a local file into ``folder`` (MD5 instant-upload first,
@@ -553,18 +599,10 @@ class GuangyaDirect:
             for chunk in iter(lambda: fh.read(1024 * 1024), b""):
                 transfer_checkpoint()
                 md5.update(chunk)
-        parent_id = self._resolve_id(normalize_cloud_path(folder, default="/"), create=True)
-        obj = self._post_api_raw(
-            "/nd.bizuserres.s/v1/get_res_center_token",
-            {"capacity": 2, "name": name, "parentId": parent_id,
-             "res": {"fileSize": size, "md5": md5.hexdigest()}},
-        )
-        data = obj.get("data") or {}
-        task_id = str(data.get("taskId") or "")
-        msg = str(obj.get("msg") or "")
-        if obj.get("code") == 156 or msg in ("上传已完成", "upload completed", "already uploaded"):
-            self._wait_upload_task(task_id)
+        data = self._start_upload(folder, name, size, md5.hexdigest())
+        if data is None:
             return
+        task_id = data["taskId"]
         creds = data.get("creds") or {}
         ak = data.get("accessKeyID") or creds.get("accessKeyID") or ""
         sk = data.get("secretAccessKey") or creds.get("secretAccessKey") or ""
@@ -573,7 +611,7 @@ class GuangyaDirect:
         endpoint = (data.get("endPoint") or data.get("fullEndPoint") or "").strip()
         object_path = data.get("objectPath") or ""
         if not (ak and sk and bucket and endpoint and object_path):
-            raise ValueError(f"光鸭上传令牌不完整：{msg or obj.get('code')}")
+            raise ValueError("光鸭上传令牌不完整")
         if not endpoint.startswith("http"):
             host = endpoint
             endpoint = "https://" + (host if host.startswith(bucket + ".") else f"{bucket}.{host}")
@@ -663,8 +701,9 @@ class GuangyaDirect:
             )
             if (obj.get("data") or {}).get("fileId"):
                 return
-            if obj.get("code") not in (145, 146, 147, 155, 163, 0) and obj.get("msg"):
-                raise ValueError(f"光鸭上传任务失败：{obj.get('msg')}")
+            code = str(obj["code"]) if obj.get("code") is not None else ""
+            if code not in ("145", "146", "147", "155", "163", "0", ""):
+                raise ValueError("光鸭上传任务失败，请核对网盘任务")
             transfer_checkpoint(1.0)
         raise ValueError("光鸭上传任务超时")
 
@@ -688,12 +727,12 @@ class GuangyaDirect:
             )
         except GuangyaAuthError:
             raise
-        except ValueError as exc:
-            raise ValueError(f"光鸭分享转存失败：分享可能已失效或提取码错误（{exc}）") from None
+        except ValueError:
+            raise ShareUnavailable("光鸭分享转存失败：分享可能已失效或提取码错误") from None
         data = obj.get("data") or {}
         access_token = str(data.get("accessToken") or obj.get("access_token") or "")
         if not access_token:
-            raise ValueError("光鸭分享转存失败：未获取到分享令牌，分享可能已失效")
+            raise ShareUnavailable("光鸭分享转存失败：未获取到分享令牌，分享可能已失效")
         file_ids: list[str] = []
         cursor: int | None = None
         for _ in range(50):
@@ -720,7 +759,7 @@ class GuangyaDirect:
         else:
             raise ValueError("光鸭分享目录过大，拒绝只转存一部分")
         if not file_ids:
-            raise ValueError("光鸭分享转存失败：分享目录为空或不可见")
+            raise ShareUnavailable("光鸭分享转存失败：分享目录为空或不可见")
         obj = self._post_api(
             "/userres/v1/restore_share",
             {"accessToken": access_token, "fileIds": file_ids, "parentId": parent_id},

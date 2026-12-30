@@ -25,11 +25,11 @@ from . import __version__
 from .cd2 import CD2
 from .connectors import (
     _split_bilingual_segment,
-    choose_candidate,
     extract_douban_user_id,
     fetch_poster,
     is_valid_douban_uid,
     parse_release,
+    rank_candidates,
 )
 from .core import (
     REMOTE_SESSION_TTL,
@@ -398,6 +398,10 @@ class CueModeBody(Model):
 
 class TmdbKeyBody(Model):
     api_key: str = Field(default="", max_length=200)
+
+
+class LocalRelayBody(Model):
+    enabled: bool = Field(strict=True)
 
 
 class AiConfigBody(Model):
@@ -1307,7 +1311,8 @@ def create_app(
             "lan_url": _compute_lan_url(request),
             "remote_password_enabled": store.has_remote_password(),
             "has_tmdb_key": bool(store.get_secret_setting("tmdb_api_key", "")),
-            "has_quark": bool(store.get_secret_setting("quark_cookie", "")),
+            "has_quark": bool(os.environ.get("QUARK_COOKIE") or store.get_secret_setting("quark_cookie", "")),
+            "local_relay_enabled": engine.local_relay_enabled(),
             "has_ai": bool(engine.ai_config()[0] and engine.ai_config()[2]),
             "ai_base_url": store.get_setting("ai_base_url", ""),
             "ai_model": store.get_setting("ai_model", ""),
@@ -1357,6 +1362,13 @@ def create_app(
 
         _threading.Thread(target=_run, daemon=True, name="cinebridge-patrol").start()
         return {"ok": True, "message": "巡检已启动"}
+
+    @app.post("/api/cue/local-relay")
+    def cue_local_relay(body: LocalRelayBody) -> dict[str, bool]:
+        _guard_demo()
+        with engine.lock:
+            store.set_setting("local_relay_enabled", "1" if body.enabled else "0")
+        return {"ok": True, "local_relay_enabled": body.enabled}
 
     @app.post("/api/cue/quark-cookie")
     def cue_quark_cookie(body: TmdbKeyBody):
@@ -1760,9 +1772,9 @@ def create_app(
                     if res.get("errors"):
                         last_err = res["errors"][0].get("message") or ""
                     continue
-                strict = choose_candidate(cand, None, items)
-                if strict:
-                    chosen = strict
+                ranked = rank_candidates(cand, None, items)
+                if ranked:
+                    chosen = ranked[0]
                     matched_query = cand
                     break
             if not chosen:
@@ -1774,7 +1786,7 @@ def create_app(
             drive = None if is_demo else _active_drive()
             if auto_enq and drive:
                 try:
-                    task = engine.enqueue_resource(chosen["id"], drive["id"])
+                    task = engine.enqueue_resource(chosen["id"], drive["id"], alternatives=ranked[1:])
                     engine.wake()
                 except Exception as exc:
                     return _err_out(str(exc) if is_safe_user_error(exc) else "提交光鸭转存任务失败")

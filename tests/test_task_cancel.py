@@ -111,6 +111,7 @@ def test_late_results_never_revive_cancelled_task(queue, stage):
 @pytest.mark.parametrize("size", [0, 4096])
 def test_cancel_quark_stream_cleans_temp_and_allows_next_task(queue, size, tmp_path, monkeypatch):
     client, store, engine, add = queue
+    store.set_setting("local_relay_enabled", "1")
     tid = add("first", quark=True)
     other = add("next")
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
@@ -151,7 +152,7 @@ def test_cancel_quark_stream_cleans_temp_and_allows_next_task(queue, size, tmp_p
     listings = iter([[old], [old, new]])
     quark = SimpleNamespace(
         http=SlowClient(), share_token=lambda *a: "test", share_media_files=lambda *a: [new],
-        ensure_folder=lambda *a: "stage", list_own=lambda *a: next(listings),
+        share_md5s=lambda *a: {}, ensure_folder=lambda *a: "stage", list_own=lambda *a: next(listings),
         save_share=lambda *a, **kw: "saved", poll_task=lambda *a: True,
         download_url=lambda *a: {"headers": {}, "url": "https://example.invalid", "size": size},
         delete_files=removed.extend,
@@ -202,7 +203,8 @@ def test_cancel_multipart_aborts_only_unfinished_upload(tmp_path, monkeypatch):
     requests = []
     remote = GuangyaDirect({"access_token": "test"})
     remote._resolve_id = lambda *a, **kw: "folder"
-    remote._post_api_raw = lambda *a, **kw: {"data": {
+    remote._post_api_raw = lambda *a, **kw: {"code": 0, "data": {
+        "taskId": "upload-task",
         "accessKeyID": "test", "secretAccessKey": "test", "sessionToken": "test",
         "bucketName": "test", "endPoint": "https://example.invalid", "objectPath": "file",
     }}

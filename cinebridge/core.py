@@ -465,6 +465,8 @@ class Store:
                     db.execute("ALTER TABLE watchlist ADD COLUMN cover TEXT NOT NULL DEFAULT ''")
                 # Keep old rows for local history, outside the active queue and API.
                 task_columns = {r[1] for r in db.execute("PRAGMA table_info(tasks)")}
+                if "source_options" not in task_columns:
+                    db.execute("ALTER TABLE tasks ADD COLUMN source_options TEXT NOT NULL DEFAULT ''")
                 if "magnet" in task_columns:
                     with acquire_instance_lock(self.directory / "worker.lock"):
                         db.execute("ALTER TABLE tasks RENAME COLUMN magnet TO share_url")
@@ -796,9 +798,14 @@ class Store:
             folder += f"/Season {season:02d}"
         return folder
 
-    def enqueue_share(self, title, share_url, password, downloader_id, root, year=None, name="", tmdb_id=None):
+    def enqueue_share(
+        self, title, share_url, password, downloader_id, root, year=None, name="", tmdb_id=None, alternatives=()
+    ):
         fields = share_fields(share_url, password)
         canonical, h = fields["share_url"], fields["share_key"]
+        urls = list(dict.fromkeys([canonical, *(share_fields(url)["share_url"] for url in alternatives)]))
+        # Keep an encrypted snapshot beyond the search-cache lifetime, never in public task responses.
+        options = self.cipher.encrypt(json.dumps(urls).encode()).decode() if len(urls) > 1 else ""
         if not isinstance(root, str) or not root.startswith("/") or ".." in root.split("/") or "\\" in root:
             raise ValueError("目标目录须为绝对云盘路径")
         folder = self.media_folder(root, title, year=year, name=name, tmdb_id=tmdb_id)
@@ -821,8 +828,27 @@ class Store:
                     "VALUES (?,?,?,?,?,?,?,?)",
                     (tid, title[:200], canonical, h, downloader_id, folder, now, now),
                 )
+            if not existing or old_status in ("cancelled", "failed"):
+                db.execute("UPDATE tasks SET source_options=? WHERE id=?", (options, tid))
             saved = db.execute("SELECT * FROM tasks WHERE status!='archived' AND id=?", (tid,)).fetchone()
         return self._decode_task(saved)
+
+    def task_sources(self, task):
+        with self.db() as db:
+            row = db.execute("SELECT source_options FROM tasks WHERE id=?", (task["id"],)).fetchone()
+        if not row or not row[0]:
+            return [task["share_url"]]
+        return json.loads(self.cipher.decrypt(row[0].encode()))
+
+    def select_task_source(self, tid, url):
+        """Keep the task ID and watchlist link stable. Never claim another task's share."""
+        fields = share_fields(url)
+        with self.write_db() as db:
+            changed = db.execute(
+                "UPDATE OR IGNORE tasks SET share_url=?,share_key=?,updated=? WHERE id=? AND status='submitting'",
+                (fields["share_url"], fields["share_key"], time.time(), tid),
+            )
+            return changed.rowcount == 1
 
     def delete_task(self, tid):
         with self.write_db() as db:
@@ -898,6 +924,7 @@ class Store:
     @staticmethod
     def _decode_task(row):
         out = dict(row)
+        out.pop("source_options", None)
         try:
             files = json.loads(out["files"])
             out["files"] = files if isinstance(files, list) else []
