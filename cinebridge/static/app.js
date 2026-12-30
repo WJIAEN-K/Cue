@@ -3683,7 +3683,7 @@ volumes:
 
             <div class="sub-block">
               <h4>夸克网盘（跨盘转存）</h4>
-              <p class="help">${d.has_quark ? "已绑定夸克。搜到夸克源时自动转存到光鸭（经夸克直链离线）。" : "绑定后，搜到夸克源可自动转存到光鸭。扫码需 Cue 与手机同网；也可粘贴浏览器里的夸克 Cookie。"}</p>
+              <p class="help">${d.has_quark ? "已绑定夸克。搜到夸克源时自动中转到光鸭（本地下载后上传）。" : "绑定后，搜到夸克源可自动转存到光鸭。扫码需 Cue 与手机同网；也可粘贴浏览器里的夸克 Cookie。"}</p>
               <div class="btn-row"><button type="button" class="ghost btn-sm" data-action="quark-qr">${d.has_quark ? "重新扫码绑定" : "夸克扫码绑定"}</button></div>
               <div id="quark-qr-box"></div>
               <form id="quark-cookie-form" class="stack">
