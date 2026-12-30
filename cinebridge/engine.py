@@ -223,6 +223,119 @@ class Engine:
         self.store.set_setting(cache_key, str(tmdb_id) if tmdb_id else "none")
         return tmdb_id
 
+    # -- AI candidate selection -------------------------------------------
+    def ai_config(self):
+        base = (os.environ.get("CUE_AI_BASE_URL") or self.store.get_setting("ai_base_url", "")).strip()
+        model = (os.environ.get("CUE_AI_MODEL") or self.store.get_setting("ai_model", "")).strip()
+        key = (os.environ.get("CUE_AI_API_KEY") or self.store.get_secret_setting("ai_api_key", "")).strip()
+        return base, key, model
+
+    def pick_candidate(self, title, year, pool, context=""):
+        """Rule choice first; AI may override among compliant candidates
+        or decline all. Falls back to rules when AI is unconfigured."""
+        rule_pick = choose_candidate(title, year, pool, allow_single_episode=False)
+        base, key, model = self.ai_config()
+        if not (base and model and pool):
+            return rule_pick
+        from .ai_pick import ai_pick
+
+        ctx = context or f"目标作品：《{title}》({year or '年份未知'})"
+        picked = ai_pick(base, key, model, ctx, pool)
+        if picked is not None:
+            return picked
+        return rule_pick
+
+    # -- missing-episode patrol -------------------------------------------
+    def patrol(self, force: bool = False) -> dict:
+        """Scan library TV/Anime, compare with TMDB aired episodes, and
+        enqueue gap-filling sources. Runs at most daily unless forced."""
+        now = time.time()
+        last = float(self.store.get_setting("patrol_last", "0") or 0)
+        if not force and now - last < 24 * 3600:
+            return {"skipped": True}
+        if getattr(self, "_patrol_lock", None) is None:
+            self._patrol_lock = threading.Lock()
+        if not self._patrol_lock.acquire(blocking=False):
+            return {"skipped": True, "reason": "巡检进行中"}
+        try:
+            return self._patrol_inner(now)
+        finally:
+            self._patrol_lock.release()
+
+    def _patrol_inner(self, now: float) -> dict:
+        from .patrol import aired_episodes, missing_episodes, scan_library
+        from .tmdb import TmdbLookup
+
+        report = {"shows": 0, "gaps": 0, "enqueued": 0, "details": []}
+        drive_conns = [
+            c for c in self.store.connections(private=True)
+            if c["kind"] == "guangya" and c["enabled"]
+        ]
+        api_key = (os.environ.get("TMDB_API_KEY") or self.store.get_secret_setting("tmdb_api_key", "")).strip()
+        if not drive_conns or not api_key:
+            report["reason"] = "需要光鸭连接 + TMDB key 才能巡检"
+            self.store.set_setting("patrol_last", str(now))
+            return report
+        conn = drive_conns[0]
+        root = conn["config"].get("root", "/Mediary Scout")
+        drive = self.downloader_factory(conn)
+        tmdb = TmdbLookup(api_key)
+        active_folders = {
+            t["folder"] for t in self.store.tasks()
+            if t["status"] in ("queued", "submitting", "submitted", "downloading", "needs_review")
+        }
+        try:
+            shows = scan_library(drive, root)
+        finally:
+            if hasattr(drive, "close"):
+                drive.close()
+        for show in shows:
+            if self.stop_event.is_set():
+                break
+            tmdb_id = show["tmdb_id"] or self.tmdb_id_for(
+                show["title"], show["year"], f"{show['title']} Season 1"
+            )
+            if not tmdb_id:
+                continue
+            detail = tmdb.tv_detail(tmdb_id)
+            if not detail:
+                continue
+            report["shows"] += 1
+            gaps = missing_episodes(show["present"], aired_episodes(detail))
+            if not gaps:
+                continue
+            report["gaps"] += sum(len(v) for v in gaps.values())
+            gap_text = "、".join(
+                f"S{s:02d}缺{','.join(str(e) for e in eps[:12])}" for s, eps in gaps.items()
+            )
+            if show["folder"] in active_folders or any(
+                f.startswith(show["folder"]) for f in active_folders
+            ):
+                report["details"].append(f"{show['title']} {gap_text}（已有任务在跑）")
+                continue
+            pool = (self.search(show["title"]).get("items") or [])
+            candidate = self.pick_candidate(
+                show["title"], show["year"], pool,
+                context=f"目标作品：《{show['title']}》({show['year'] or ''})，巡检补缺：{gap_text}",
+            )
+            if not candidate:
+                report["details"].append(f"{show['title']} {gap_text}（无合规源，下轮重试）")
+                continue
+            try:
+                self.enqueue_resource(candidate["id"], conn["id"])
+                report["enqueued"] += 1
+                report["details"].append(f"{show['title']} {gap_text}（已入队补缺）")
+            except Exception as exc:
+                report["details"].append(f"{show['title']} {gap_text}（入队失败：{exc}）")
+        self.store.set_setting("patrol_last", str(now))
+        self.store.set_setting("patrol_report", json.dumps(report, ensure_ascii=False))
+        if report["enqueued"]:
+            self.wake()
+        self.store.event(
+            f"巡检完成：{report['shows']} 部剧，缺 {report['gaps']} 集，补缺入队 {report['enqueued']} 个"
+        )
+        return report
+
     def enqueue_resource(self, rid, downloader_id=""):
         if not downloader_id:
             choices = [c for c in self.store.connections() if c["kind"] in DRIVE_KINDS and c["enabled"]]
@@ -863,9 +976,7 @@ class Engine:
             had_error = bool(search_res.get("errors")) and not items_found
             short_retry_ts = now - 6 * 3600 + 180
             pool = items_found if want_auto_dl else [i for i in items_found if i.get("format") != "share"]
-            candidate = choose_candidate(
-                item["title"], item["year"], pool, allow_single_episode=False
-            )
+            candidate = self.pick_candidate(item["title"], item["year"], pool)
             cur_wl = self.store.watchlist_item(item["id"])
             cur_sub = self.store.subscription(item["subscription_id"])
             if not cur_wl or cur_wl["status"] != "waiting" or not cur_sub or not cur_sub.get("enabled"):
@@ -953,6 +1064,8 @@ class Engine:
                         with contextlib.suppress(ValueError):
                             self.sync(sub["id"], manual=False)
                 self.search_waiting()
+                with contextlib.suppress(Exception):
+                    self.patrol()
                 self.store.cleanup_resources()
                 self.worker_error = ""
             except Exception:

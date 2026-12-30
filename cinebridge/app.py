@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import hmac
 import os
 import posixpath
@@ -400,6 +401,12 @@ class CueModeBody(Model):
 
 class TmdbKeyBody(Model):
     api_key: str = Field(default="", max_length=200)
+
+
+class AiConfigBody(Model):
+    base_url: str = Field(default="", max_length=300)
+    model: str = Field(default="", max_length=200)
+    api_key: str = Field(default="", max_length=500)
 
 
 class CueDoubanBody(Model):
@@ -1333,6 +1340,11 @@ def create_app(
             "remote_password_enabled": store.has_remote_password(),
             "has_tmdb_key": bool(store.get_secret_setting("tmdb_api_key", "")),
             "has_quark": bool(store.get_secret_setting("quark_cookie", "")),
+            "has_ai": bool(engine.ai_config()[0] and engine.ai_config()[2]),
+            "ai_base_url": store.get_setting("ai_base_url", ""),
+            "ai_model": store.get_setting("ai_model", ""),
+            "patrol_last": float(store.get_setting("patrol_last", "0") or 0),
+            "patrol_report": store.get_setting("patrol_report", ""),
             "is_external_request": _is_external,
             "mode": mode or ("guangya" if drive else "magnet"),
             "setup_done": setup_done,
@@ -1353,6 +1365,30 @@ def create_app(
         with engine.lock:
             store.set_secret_setting("tmdb_api_key", body.api_key.strip())
         return {"ok": True, "has_tmdb_key": bool(body.api_key.strip())}
+
+    @app.post("/api/cue/ai-config")
+    def cue_ai_config(body: AiConfigBody):
+        _guard_demo()
+        with engine.lock:
+            store.set_setting("ai_base_url", body.base_url.strip())
+            store.set_setting("ai_model", body.model.strip())
+            if body.api_key.strip():
+                store.set_secret_setting("ai_api_key", body.api_key.strip())
+            elif not body.base_url.strip():
+                store.set_secret_setting("ai_api_key", "")
+        return {"ok": True, "has_ai": bool(engine.ai_config()[0] and engine.ai_config()[2])}
+
+    @app.post("/api/cue/patrol")
+    def cue_patrol():
+        _guard_demo()
+        import threading as _threading
+
+        def _run():
+            with contextlib.suppress(Exception):
+                engine.patrol(force=True)
+
+        _threading.Thread(target=_run, daemon=True, name="cinebridge-patrol").start()
+        return {"ok": True, "message": "巡检已启动"}
 
     @app.post("/api/cue/quark-cookie")
     def cue_quark_cookie(body: TmdbKeyBody):

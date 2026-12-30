@@ -3692,6 +3692,24 @@ volumes:
               </form>
             </div>
 
+
+            <div class="sub-block">
+              <h4>缺集巡检</h4>
+              <p class="help">每天自动扫光鸭 TV/Anime 文件夹，对照 TMDB 已播集数，缺集按家规自动补齐（需 TMDB key）。${d.patrol_last ? "上次巡检：" + new Date(d.patrol_last * 1000).toLocaleString() : "尚未巡检过。"}</p>
+              <div class="btn-row"><button type="button" class="ghost btn-sm" data-action="patrol-now">立即巡检</button></div>
+            </div>
+
+            <div class="sub-block">
+              <h4>AI 选源（可选）</h4>
+              <p class="help">${d.has_ai ? "已配置。自动入库（豆瓣等待/巡检补缺）时由 AI 在合规候选里挑源，失败自动回退规则选源。" : "填 OpenAI 兼容接口后，自动入库时由 AI 挑源（治标题噪音）；不填则用家规规则选源。"}</p>
+              <form id="ai-config-form" class="stack">
+                <input id="ai-base-url" class="input" type="url" placeholder="接口地址，如 https://api.deepseek.com/v1" value="${d.ai_base_url || ""}" />
+                <input id="ai-model" class="input" type="text" placeholder="模型名，如 deepseek-chat" value="${d.ai_model || ""}" />
+                <input id="ai-api-key" class="input" type="password" placeholder="API key（留空不修改；清空接口地址保存则停用）" />
+                <div class="btn-row"><button type="submit" class="ghost btn-sm">保存 AI 配置</button></div>
+              </form>
+            </div>
+
             <div class="sub-block">
               <h4>手动提交磁力链</h4>
               <form id="manual-import-form" class="stack">
@@ -4053,6 +4071,15 @@ volumes:
     const action = btn.dataset.action;
 
     try {
+      if (action === "patrol-now") {
+        try {
+          await api("/api/cue/patrol", { method: "POST", body: {} });
+          showToast("巡检已启动，稍后看任务列表");
+        } catch (err) {
+          showToast(sanitizeUserErrorMessage(err, "巡检启动失败"));
+        }
+        return;
+      }
       if (action === "quark-qr") {
         const box = $("#quark-qr-box");
         const started = await api("/api/quark/qr/start", { method: "POST", body: {} });
@@ -4877,6 +4904,16 @@ volumes:
         await loadState({ silent: true });
         renderSettingsDialog({ openAdvanced: true });
         showToast("TMDB key 已保存");
+      } catch (err) {
+        showToast(sanitizeUserErrorMessage(err, "保存失败"));
+      }
+    } else if (form.id === "ai-config-form") {
+      e.preventDefault();
+      try {
+        await api("/api/cue/ai-config", { method: "POST", body: { base_url: $("#ai-base-url").value.trim(), model: $("#ai-model").value.trim(), api_key: $("#ai-api-key").value.trim() } });
+        await loadState({ silent: true });
+        renderSettingsDialog({ openAdvanced: true });
+        showToast("AI 配置已保存");
       } catch (err) {
         showToast(sanitizeUserErrorMessage(err, "保存失败"));
       }

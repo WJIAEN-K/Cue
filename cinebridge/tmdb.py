@@ -105,6 +105,22 @@ class TmdbLookup:
             results = self._search(media_type, params)
         return pick_tmdb_id(results, title, year, media_type)
 
+    def tv_detail(self, tmdb_id: int):
+        """Full tv detail (seasons + last_episode_to_air) or None."""
+        if not self.api_key or not tmdb_id:
+            return None
+        try:
+            r = self.http.get(
+                f"{self.base_url}/tv/{int(tmdb_id)}",
+                params={"api_key": self.api_key, "language": "zh-CN"},
+                timeout=10.0,
+                follow_redirects=True,
+            )
+            r.raise_for_status()
+            return r.json()
+        except Exception:
+            return None
+
     def _search(self, media_type, params):
         try:
             r = self.http.get(
