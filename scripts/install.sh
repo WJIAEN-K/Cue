@@ -17,12 +17,12 @@ if ! [[ "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
   exit 1
 fi
 
-MIRROR_BASE="${CUE_MIRROR_BASE:-https://cue.mukicheung.com}"
+MIRROR_BASE="${CUE_MIRROR_BASE:-}"
 MIRROR_BASE="${MIRROR_BASE%/}"
 MIRROR_HOST="${MIRROR_BASE#https://}"
 MIRROR_HOST="${MIRROR_HOST#http://}"
 MIRROR_HOST="${MIRROR_HOST%/}"
-TARGET_VERSION="2.0.3"
+TARGET_VERSION="2.3.0"
 url="http://127.0.0.1:${PORT}"
 
 local_health_body() {
@@ -121,13 +121,13 @@ sync_source_tree() {
 
 fetch_latest_source() {
   local dest="$1"
-  local repo="${2:-Mukicheung/Cue}"
+  local repo="${2:-WJIAEN-K/Cue}"
   local tmp_dir
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cue-src.XXXXXX")"
   local tmp_tgz="$tmp_dir/pkg.tar.gz"
   local tmp_ext="$tmp_dir/extracted"
 
-  if curl -fsSL --connect-timeout 6 --max-time 45 "${MIRROR_BASE}/cue-latest.tar.gz" -o "$tmp_tgz" 2>/dev/null; then
+  if [[ -n "$MIRROR_BASE" ]] && curl -fsSL --connect-timeout 6 --max-time 45 "${MIRROR_BASE}/cue-latest.tar.gz" -o "$tmp_tgz" 2>/dev/null; then
     mkdir -p "$tmp_ext"
     if tar -xzf "$tmp_tgz" -C "$tmp_ext" --strip-components=1 2>/dev/null && sync_source_tree "$tmp_ext" "$dest"; then
       rm -rf "$tmp_dir"
@@ -213,7 +213,7 @@ if [[ -f ./compose.yaml && -f ./pyproject.toml ]] && grep -q 'name = "cinebridge
     fetch_latest_source "$install_dir" || echo "提示：在线拉取更新未成功，将继续使用当前本地代码启动。"
   fi
 else
-  CUE_REPO="${CUE_REPO:-Mukicheung/Cue}"
+  CUE_REPO="${CUE_REPO:-WJIAEN-K/Cue}"
   [[ "$CUE_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo '无效仓库名称' >&2; exit 1; }
   install_dir="${CUE_INSTALL_DIR:-$HOME/cue}"
   if [[ -f "$install_dir/pyproject.toml" && "$FORCE_UPDATE" != "1" ]] && ! grep -q "version = \"${TARGET_VERSION}\"" "$install_dir/pyproject.toml"; then
@@ -253,7 +253,7 @@ wait_and_open_browser() {
 
 if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
   echo "检测到运行中的 Docker，正在拉取最新镜像并启动 Cue..."
-  if docker pull "${MIRROR_HOST}/mukicheung/cue:latest" >/dev/null 2>&1; then
+  if [[ -n "$MIRROR_BASE" ]] && docker pull "${MIRROR_HOST}/mukicheung/cue:latest" >/dev/null 2>&1; then
     docker tag "${MIRROR_HOST}/mukicheung/cue:latest" cinebridge:local >/dev/null 2>&1 || true
     if CUE_PORT="$PORT" docker compose up -d --no-build --force-recreate --wait --wait-timeout 120; then
       wait_and_open_browser "$url" || true
@@ -375,7 +375,7 @@ bootstrap_with_uv() {
   else
     echo "本机未检测到 Python 3.11+，正在自动下载轻量独立运行引擎（免装 Xcode 与 Homebrew）..."
     mkdir -p "$uv_dir"
-    if ! (curl -LsSf --connect-timeout 6 --max-time 45 "${MIRROR_BASE}/uv-install.sh" | env UV_UNMANAGED_INSTALL="$uv_dir" sh >/dev/null 2>&1 \
+    if ! (curl -LsSf --connect-timeout 6 --max-time 45 "${MIRROR_BASE:-https://cue.mukicheung.com}/uv-install.sh" | env UV_UNMANAGED_INSTALL="$uv_dir" sh >/dev/null 2>&1 \
       || curl -LsSf --connect-timeout 10 --max-time 60 "https://astral.sh/uv/install.sh" | env UV_UNMANAGED_INSTALL="$uv_dir" sh >/dev/null 2>&1); then
       return 1
     fi
