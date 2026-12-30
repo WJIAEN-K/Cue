@@ -1,6 +1,8 @@
-"""Regression tests for zero-config public gateway, smart candidate matching, Douban links, and 115 lifecycle."""
+"""Regression tests for zero-config public gateway, smart candidate matching, Douban links, and GuangYaPan lifecycle."""
 
 from __future__ import annotations
+
+import json
 
 import httpx
 import pytest
@@ -11,7 +13,7 @@ from cinebridge.app import create_app
 from cinebridge.connectors import DoubanSource, choose_candidate, extract_douban_user_id
 from cinebridge.core import Store, clean_folder_title
 from cinebridge.engine import BUILTIN_SOURCE_ID, DEFAULT_PUBLIC_GATEWAY, Engine
-from cinebridge.p115 import P115Direct
+from cinebridge.guangya import GuangyaDirect
 
 MAG_A = "magnet:?xt=urn:btih:" + "a1" * 20
 MAG_B = "magnet:?xt=urn:btih:" + "b2" * 20
@@ -21,14 +23,14 @@ def test_choose_candidate_real_world_releases_and_anti_mismatch():
     dune_pool = [
         {
             "title": "1017 沙丘4k Dune",
-            "name": "1017.沙丘4k Dune.1984.2160p.BluRay.HEVC.DTS-HD.MA.5.1-TASTED[4ksj.com]",
+            "name": "1017.沙丘4k Dune.1984.2160p.BluRay.HEVC.DTS-HD.MA.5.1-TASTED[中字][4ksj.com]",
             "year": 1984,
             "resolution": 2160,
             "size": 0,
         },
         {
             "title": "1115 沙丘4K Dune",
-            "name": "1115.沙丘4K.Dune.2021.2160p.BluRay.HEVC.TrueHD.7.1.Atmos-DDN[4ksj.com]",
+            "name": "1115.沙丘4K.Dune.2021.2160p.BluRay.HEVC.TrueHD.7.1.Atmos-DDN[中字][4ksj.com]",
             "year": 2021,
             "resolution": 2160,
             "size": 25 * 1024**3,
@@ -56,15 +58,13 @@ def test_choose_candidate_real_world_releases_and_anti_mismatch():
         },
     ]
 
-    # 《沙丘2》(2024) 命中 '2200.沙丘2...' 且不命中 2021 《沙丘》或《沙丘：预言》
-    hit_dune2_raw = choose_candidate("沙丘2", 2024, dune_pool)
-    assert hit_dune2_raw is not None
-    assert "2200.沙丘2" in hit_dune2_raw["name"]
+    # 《沙丘2》(2024) 池中只有杜比视界原盘版，按规则排除 -> 无候选
+    assert choose_candidate("沙丘2", 2024, dune_pool) is None
 
     # 若同时存在单文件 4K 直播源与 BDMV 原盘，优先选单文件 4K 直播源
     single_file_4k = {
-        "title": "沙丘2[HDR+杜比视界双版本][国英多音轨+中文字幕] Dune Part Two",
-        "name": "沙丘2[HDR+杜比视界双版本][国英多音轨+中文字幕].Dune.Part.Two.2024.BluRay.2160p.DoVi.x265-DreamHD 24.62GB-58205",
+        "title": "沙丘2[HDR][国英多音轨+中文字幕] Dune Part Two",
+        "name": "沙丘2[HDR][国英多音轨+中文字幕].Dune.Part.Two.2024.BluRay.2160p.HDR.10bit.x265-DreamHD 24.62GB-58205",
         "year": 2024,
         "resolution": 2160,
         "size": 0,
@@ -81,7 +81,7 @@ def test_choose_candidate_real_world_releases_and_anti_mismatch():
     # 《第九区》(2009) 命中 '0835.第九区4k.District.9.2009...'（以及电影节差 1 年容错）
     d9_cand = {
         "title": "0835 第九区4k District 9",
-        "name": "0835.第九区4k.District.9.2009.2160p.UHD.BluRay.x265.10bit.HDR.DTS-HD.MA.5.1",
+        "name": "0835.第九区4k.District.9.2009.2160p.UHD.BluRay.x265.10bit.HDR.DTS-HD.MA.5.1.中字",
         "year": 2009,
         "resolution": 2160,
         "size": 0,
@@ -93,14 +93,14 @@ def test_choose_candidate_real_world_releases_and_anti_mismatch():
     # 《我变美的那夏天 第一季》命中第一季全集包，且绝不误匹第二季
     s1_cand = {
         "title": "我变美的那夏天 第一季[全7集]",
-        "name": "我变美的那夏天 第一季[全7集].The.Summer.I.Turned.Pretty.S01.2160p.WEB-DL.H265",
+        "name": "我变美的那夏天 第一季[全7集][中字].The.Summer.I.Turned.Pretty.S01.2160p.WEB-DL.H265",
         "year": None,
         "resolution": 2160,
         "size": 0,
     }
     s2_cand = {
         "title": "我变美的那夏天 第二季[全8集]",
-        "name": "我变美的那夏天 第二季[全8集].The.Summer.I.Turned.Pretty.S02.2160p.WEB-DL.H265",
+        "name": "我变美的那夏天 第二季[全8集][中字].The.Summer.I.Turned.Pretty.S02.2160p.WEB-DL.H265",
         "year": None,
         "resolution": 2160,
         "size": 0,
@@ -205,7 +205,7 @@ def test_builtin_public_gateway_zero_config_and_preserve_value_error(tmp_path, m
             return [
                 {
                     "title": "沙丘2",
-                    "name": "2200.沙丘2.Dune.Part.Two.2024.2160p",
+                    "name": "2200.沙丘2.Dune.Part.Two.2024.2160p.中字",
                     "year": 2024,
                     "resolution": 2160,
                     "size": 20_000_000_000,
@@ -241,7 +241,7 @@ def test_builtin_public_gateway_zero_config_and_preserve_value_error(tmp_path, m
     assert err_sr["errors"][0]["message"] == "请求过于频繁，请稍后再试"
 
 
-def test_115_lifecycle_reenqueue_delete_unbind_and_deep_bdmv(tmp_path, monkeypatch):
+def test_guangya_lifecycle_reenqueue_delete_unbind_and_deep_bdmv(tmp_path, monkeypatch):
     assert clean_folder_title("2200.沙丘2[HDR+杜比视界][4ksj.com].Dune.Part.Two.2024.2160p.BluRay") == "沙丘2 Dune Part Two 2024"
 
     app = create_app(tmp_path, worker=False)
@@ -252,17 +252,30 @@ def test_115_lifecycle_reenqueue_delete_unbind_and_deep_bdmv(tmp_path, monkeypat
     prepare_calls = []
     monkeypatch.setattr(
         app_mod,
+        "qr_start",
+        lambda: {
+            "device_code": "dev-code", "user_code": "ABCD",
+            "verification_uri": "https://www.guangyapan.com/device?user_code=ABCD",
+            "expires_in": 300, "interval": 2, "client_id": "c", "device_id": "d" * 32,
+        },
+    )
+    monkeypatch.setattr(
+        app_mod,
         "qr_poll",
-        lambda uid, t, s, a: {
+        lambda device_code, client_id, device_id: {
             "state": "confirmed",
-            "cookie": "UID=99_A1_1; CID=c; SEID=s",
+            "access_token": "tok99",
+            "refresh_token": "ref99",
+            "expires_in": 3600,
             "account": "影迷99",
-            "user_id": "99",
+            "uid": "99",
+            "client_id": client_id,
+            "device_id": device_id,
         },
     )
 
-    class SpyP115:
-        def __init__(self, cfg):
+    class SpyGuangya:
+        def __init__(self, cfg, **kwargs):
             pass
 
         def prepare(self, root):
@@ -271,7 +284,7 @@ def test_115_lifecycle_reenqueue_delete_unbind_and_deep_bdmv(tmp_path, monkeypat
 
         def submit(self, magnet, folder):
             if magnet == MAG_B:
-                raise ValueError("115 离线添加失败：本月离线配额已用完")
+                raise ValueError("光鸭离线添加失败：本月离线配额已用完")
 
         def status(self, info_hash, folder=""):
             return {"status": "downloading", "progress": 10}
@@ -282,18 +295,19 @@ def test_115_lifecycle_reenqueue_delete_unbind_and_deep_bdmv(tmp_path, monkeypat
         def close(self):
             pass
 
-    monkeypatch.setattr(app_mod, "P115Direct", SpyP115)
-    engine.downloader_factory = lambda c: SpyP115(c["config"])
+    monkeypatch.setattr(app_mod, "GuangyaDirect", SpyGuangya)
+    engine.downloader_factory = lambda c: SpyGuangya(c["config"])
 
     # 1) 扫码成功瞬间绝不调用 prepare("/Cue影音") 污染网盘根目录
+    start = client.post("/api/guangya/qr/start", json={}).json()
     poll = client.post(
-        "/api/115/qr/poll",
-        json={"uid": "qruid88888888", "time": 1, "sign": "s", "app": "wechatmini", "root": "/Cue影音"},
+        "/api/guangya/qr/poll",
+        json={"session_id": start["session_id"], "root": "/Cue影音"},
     )
     assert poll.status_code == 200
     assert prepare_calls == []
 
-    # 2) cancelled 任务再次存 115 自动重新激活为 queued（解除永久死锁）
+    # 2) cancelled 任务再次存光鸭 自动重新激活为 queued（解除永久死锁）
     res_a = store.cache_resource(
         {"title": "2200.沙丘2.2024.2160p", "name": "2200.沙丘2.2024.2160p", "magnet": MAG_A, "size": 1, "format": "magnet"},
         "import",
@@ -301,7 +315,7 @@ def test_115_lifecycle_reenqueue_delete_unbind_and_deep_bdmv(tmp_path, monkeypat
     assert res_a["info_hash"] == "a1" * 20
     t1 = client.post("/api/tasks", json={"resource_id": res_a["id"]}).json()
     assert t1["status"] == "queued"
-    assert "/沙丘2 2024 [" in t1["folder"]
+    assert t1["folder"] == "/Mediary Scout/Movies/沙丘2 (2024)"
     client.post(f"/api/tasks/{t1['id']}/cancel")
     assert store.task(t1["id"])["status"] == "cancelled"
 
@@ -326,36 +340,41 @@ def test_115_lifecycle_reenqueue_delete_unbind_and_deep_bdmv(tmp_path, monkeypat
     assert client.delete(f"/api/tasks/{t2['id']}").status_code == 200
     assert store.task(t2["id"]) is None
 
-    # 5) DELETE /api/cue/115 一键解绑 115（即使有正在下载的历史任务也不报 400 卡死）
-    unbind_res = client.delete("/api/cue/115")
+    # 5) DELETE /api/cue/guangya 一键解绑光鸭云盘（即使有正在下载的历史任务也不报 400 卡死）
+    unbind_res = client.delete("/api/cue/guangya")
     assert unbind_res.status_code == 200
-    assert unbind_res.json()["has_115"] is False
+    assert unbind_res.json()["has_guangya"] is False
     assert unbind_res.json()["mode"] == "magnet"
 
-    # 6) P115Direct 目录翻页与 BDMV 深层原盘 (depth <= 5) 媒体文件发现
+    # 6) GuangyaDirect 目录翻页与 BDMV 深层原盘 (depth <= 5) 媒体文件发现
     tree = {
-        "0": [{"n": "Movies", "cid": "10"}],
-        "10": [{"n": "Dune2_Disk", "cid": "20"}],
-        "20": [{"n": "DUNE_PART_TWO_UHD", "cid": "30"}],
-        "30": [{"n": "BDMV", "cid": "40"}],
-        "40": [{"n": "STREAM", "cid": "50"}],
-        "50": [{"n": "00001.m2ts", "fid": "f99", "s": 68_000_000_000}],
+        "": [{"fileName": "Movies", "fileId": "10", "fileSize": 0, "resType": 2}],
+        "10": [{"fileName": "Dune2_Disk", "fileId": "20", "fileSize": 0, "resType": 2}],
+        "20": [{"fileName": "DUNE_PART_TWO_UHD", "fileId": "30", "fileSize": 0, "resType": 2}],
+        "30": [{"fileName": "BDMV", "fileId": "40", "fileSize": 0, "resType": 2}],
+        "40": [{"fileName": "STREAM", "fileId": "50", "fileSize": 0, "resType": 2}],
+        "50": [{"fileName": "00001.m2ts", "fileId": "f99", "fileSize": 68_000_000_000, "resType": 1}],
     }
 
-    def p115_tree_handler(req: httpx.Request) -> httpx.Response:
-        cid = req.url.params.get("cid", "0")
-        offset = int(req.url.params.get("offset", "0"))
-        if cid == "0" and offset == 0:
-            # 模拟第一页 50 个普通文件，第二页才是目标文件夹 Movies
-            files_page = [{"n": f"loose_{i}.txt", "fid": f"lf{i}", "s": 10} for i in range(50)]
-            return httpx.Response(200, json={"state": True, "count": 51, "data": files_page})
-        if cid == "0" and offset >= 50:
-            return httpx.Response(200, json={"state": True, "count": 51, "data": tree["0"]})
-        return httpx.Response(200, json={"state": True, "count": len(tree.get(cid, [])), "data": tree.get(cid, [])})
+    def guangya_tree_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content or b"{}")
+        parent = body.get("parentId", "")
+        page = int(body.get("page", 0))
+        if parent == "" and page == 0:
+            # First page: 50 loose files; target folder only appears on page 2
+            files_page = [
+                {"fileName": f"loose_{i}.txt", "fileId": f"lf{i}", "fileSize": 10, "resType": 1}
+                for i in range(50)
+            ]
+            return httpx.Response(200, json={"code": 0, "msg": "success",
+                "data": {"total": 51, "list": files_page}})
+        rows = tree.get(parent, [])
+        return httpx.Response(200, json={"code": 0, "msg": "success",
+            "data": {"total": 51 if parent == "" else len(rows), "list": rows}})
 
-    p_adapter = P115Direct(
-        {"cookie": "UID=1_A1_1; CID=x; SEID=y"},
-        http=httpx.Client(transport=httpx.MockTransport(p115_tree_handler)),
+    p_adapter = GuangyaDirect(
+        {"access_token": "tok"},
+        http=httpx.Client(transport=httpx.MockTransport(guangya_tree_handler)),
     )
     assert [d["name"] for d in p_adapter.ls_dirs("/")] == ["Movies"]
     m2ts = p_adapter.media_files("/Movies/Dune2_Disk")

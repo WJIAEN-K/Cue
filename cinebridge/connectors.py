@@ -17,7 +17,13 @@ from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
 import httpx
 from bs4 import BeautifulSoup
 
-from .core import VIEWER_IP_CTX, normalize_magnet, torrent_magnet
+from .core import (
+    VIEWER_IP_CTX,
+    normalize_magnet,
+    parse_guangya_share_url,
+    parse_quark_share_url,
+    torrent_magnet,
+)
 
 
 class DoubanRateLimitError(ValueError):
@@ -663,6 +669,153 @@ class GatewaySource:
         return norm_mag
 
 
+
+class PanSouSource:
+    """PanSou (fish2018/pansou) search source: aggregates Telegram-channel
+    cloud-drive shares. Only magnets and GuangYaPan shares are kept — those
+    are what Cue's downloaders can actually ingest (magnet offline-add /
+    share transfer). Other brands' shares are dropped at search time.
+
+    PanSou answers asynchronously: the first call returns cached results and
+    plugin results land on later calls, so poll until the link count stops
+    growing (same approach as Mediary Scout's provider).
+    """
+
+    def __init__(self, config, http=None, sleep=time.sleep):
+        self.config = config
+        self.sleep = sleep
+        if http is not None:
+            self.http = http
+            return
+        # Public instances may need the env/system proxy; LAN self-hosted
+        # instances must stay direct.
+        host = (urlsplit(config.get("url", "")).hostname or "").lower()
+        is_local = host in ("localhost",) or host.endswith(".local")
+        if not is_local:
+            try:
+                is_local = ipaddress.ip_address(host).is_private
+            except ValueError:
+                pass
+        proxy_url = "" if is_local else _discover_system_http_proxy(allow_port_probe=False)
+        if proxy_url:
+            inner = _get_proxy_client(proxy_url)
+
+            class _NoClose:
+                def post(self, *a, **kw):
+                    return inner.post(*a, **kw)
+
+                def close(self):
+                    pass  # shared pooled client; engine closes per search
+
+            self.http = _NoClose()
+        else:
+            self.http = pooled_client()
+
+    def _fetch(self, query):
+        url = self.config["url"].rstrip("/") + "/api/search"
+        try:
+            r = self.http.post(url, json={"kw": query, "res": "all"}, timeout=20.0, follow_redirects=True)
+            r.raise_for_status()
+            obj = r.json()
+        except httpx.HTTPError:
+            raise ValueError("PanSou 搜索源暂不可用，请检查服务地址") from None
+        except ValueError:
+            raise ValueError("PanSou 返回了非 JSON 响应，请检查服务地址") from None
+        if not isinstance(obj, dict) or obj.get("code") != 0:
+            raise ValueError("PanSou 搜索失败，请稍后再试")
+        data = obj.get("data") or {}
+        results = data.get("results") or []
+        if not isinstance(results, list):
+            raise ValueError("PanSou 返回格式异常")
+        return results
+
+    @staticmethod
+    def _items(results):
+        items, seen = [], set()
+        for result in results:
+            if not isinstance(result, dict):
+                continue
+            title = str(result.get("title") or "").strip()
+            for link in result.get("links") or []:
+                if not isinstance(link, dict):
+                    continue
+                url = str(link.get("url") or "").strip()
+                if not url or url in seen:
+                    continue
+                name = title or url
+                if url.lower().startswith("magnet:?"):
+                    try:
+                        norm_mag, _ = normalize_magnet(url)
+                    except ValueError:
+                        continue
+                    seen.add(url)
+                    items.append(
+                        dict(
+                            parse_release(name),
+                            name=name[:500],
+                            size=0,
+                            magnet=norm_mag,
+                            format="magnet",
+                        )
+                    )
+                elif parse_guangya_share_url(url):
+                    seen.add(url)
+                    items.append(
+                        dict(
+                            parse_release(name),
+                            name=name[:500],
+                            size=0,
+                            share_url=url,
+                            share_password=str(link.get("password") or ""),
+                            share_brand="guangya",
+                            format="share",
+                        )
+                    )
+                elif parse_quark_share_url(url):
+                    seen.add(url)
+                    items.append(
+                        dict(
+                            parse_release(name),
+                            name=name[:500],
+                            size=0,
+                            share_url=url,
+                            share_password=str(link.get("password") or ""),
+                            share_brand="quark",
+                            format="share",
+                        )
+                    )
+        return items
+
+    def search(self, query):
+        items: list = []
+        last_exc = None
+        for attempt in range(4):
+            try:
+                batch = self._items(self._fetch(query))
+            except ValueError as exc:
+                last_exc = exc
+                if items:
+                    break
+                if attempt < 3:
+                    self.sleep(2.5)
+                continue
+            if len(batch) > len(items):
+                items = batch
+            elif attempt > 0:
+                break
+            if attempt < 3:
+                self.sleep(2.5)
+        if not items and last_exc is not None:
+            raise last_exc
+        return items[:500]
+
+    def resolve(self, resource):
+        if resource.get("format") == "share":
+            return resource["share_url"]
+        norm_mag, _ = normalize_magnet(resource["magnet"])
+        return norm_mag
+
+
 def normalize(text):
     return re.sub(r"[^\w]|_", "", unicodedata.normalize("NFKC", text or "").casefold())
 
@@ -1056,13 +1209,30 @@ def _candidate_matches(title: str, year: int | None, r: dict) -> bool:
     return False
 
 
+_CN_SUB_RE = re.compile(
+    r"中字|中文字幕|简繁|简体|繁体|双语|内封|内嵌|简英|简日|中英|国英|国粤|国语|特效字幕|中文"
+)
+_DV_RE = re.compile(r"(?i)杜比视界|dolby\s*vision|\bdovi\b|\bdv\b")
+_HDR_RE = re.compile(r"(?i)\bhdr(?:10\+?)?\b|hdr10")
+_10BIT_RE = re.compile(r"(?i)10\s*-?\s*bit|main\s*10")
+
+
 def choose_candidate(title, year, candidates, allow_single_episode: bool = True):
-    eligible = [
-        r
-        for r in candidates
-        if _candidate_matches(title, year, r)
-        and (allow_single_episode or not _is_single_episode(f"{r.get('name', '')} {r.get('title', '')}"))
-    ]
+    """Pick by the house rules: Chinese subtitles are mandatory, Dolby
+    Vision is excluded, and quality tiers run 4K HDR 10bit > 4K HDR >
+    4K > 1080p > lower."""
+    eligible = []
+    for r in candidates:
+        name = f"{r.get('name', '')} {r.get('title', '')}"
+        if not _candidate_matches(title, year, r):
+            continue
+        if not allow_single_episode and _is_single_episode(name):
+            continue
+        if _DV_RE.search(name):
+            continue
+        if not _CN_SUB_RE.search(name):
+            continue
+        eligible.append(r)
     if not eligible:
         return None
 
@@ -1071,14 +1241,26 @@ def choose_candidate(title, year, candidates, allow_single_episode: bool = True)
         not_raw_disc = not _is_raw_disc(name)
         not_single_ep = not _is_single_episode(name)
         res = _extract_resolution(r)
+        if res >= 2160:
+            tier = 4 if (_HDR_RE.search(name) and _10BIT_RE.search(name)) else 3 if _HDR_RE.search(name) else 2
+        elif res >= 1080:
+            tier = 1
+        else:
+            tier = 0
         r_year = r.get("year")
         exact_year = (int(r_year) == int(year)) if (year and r_year) else False
-        has_cn_sub = bool(re.search(r"中字|中文字幕|简繁|双语|国英|国粤|特效字幕", name))
-        has_hdr_dv = bool(re.search(r"(?i)杜比视界|dolby\s*vision|\bdovi\b|hdr", name))
         sz = _extract_size_bytes(r)
         # 单文件 4K 倾向合理高码率体积（4GB~65GB 优先于超大或未知 0 字节）
         reasonable_size = 1 if (4 * 1024**3 <= sz <= 65 * 1024**3) else (0 if sz > 0 else -1)
-        return (not_raw_disc, not_single_ep, res, exact_year, has_cn_sub, has_hdr_dv, reasonable_size, sz)
+        # Source preference at equal quality: Guangya share (instant
+        # transfer) > magnet (offline) > Quark share (cross-drive relay).
+        if r.get("format") == "share" and r.get("share_brand") != "quark":
+            source_rank = 2
+        elif r.get("format") == "share":
+            source_rank = 0
+        else:
+            source_rank = 1
+        return (not_raw_disc, not_single_ep, tier, exact_year, source_rank, reasonable_size, sz)
 
     return max(eligible, key=rank_key)
 

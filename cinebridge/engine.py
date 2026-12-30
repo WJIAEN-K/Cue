@@ -16,20 +16,21 @@ from .connectors import (
     DoubanSource,
     GatewaySource,
     JsonSource,
+    PanSouSource,
     choose_candidate,
     safe_poster_url,
 )
-from .core import is_safe_user_error, normalize_magnet
-from .p115 import P115AuthError, P115Direct
+from .core import is_safe_user_error, normalize_magnet, parse_quark_share_url
+from .guangya import GuangyaAuthError, GuangyaDirect
 
-DRIVE_KINDS = ("p115", "cd2")
+DRIVE_KINDS = ("guangya", "cd2")
 DEFAULT_PUBLIC_GATEWAY = "https://cue-api.nyork.cn"
 BUILTIN_SOURCE_ID = "builtin-gateway"
 
 
-def _default_downloader(connection):
-    if connection["kind"] == "p115":
-        return P115Direct(connection["config"])
+def _default_downloader(connection, on_config_update=None):
+    if connection["kind"] == "guangya":
+        return GuangyaDirect(connection["config"], on_config_update=on_config_update)
     return CD2(connection["config"])
 
 
@@ -38,7 +39,7 @@ class Engine:
 
     def __init__(self, store, downloader_factory=None, default_gateway: str = ""):
         self.store = store
-        self.downloader_factory = downloader_factory or _default_downloader
+        self.downloader_factory = downloader_factory or self._make_downloader
         self.default_gateway = (default_gateway or "").strip()
         self.lock = threading.RLock()
         self._tick_lock = threading.Lock()
@@ -52,6 +53,13 @@ class Engine:
         self.wake_event = threading.Event()
         self.last_tick = 0
         self.worker_error = ""
+
+    def _make_downloader(self, connection):
+        cid = connection.get("id", "")
+        return _default_downloader(
+            connection,
+            on_config_update=lambda updates: self.store.update_connection_config(cid, updates),
+        )
 
     def wake(self):
         self.wake_event.set()
@@ -75,7 +83,7 @@ class Engine:
         }
 
     def source(self, connection):
-        return {"alist": AlistSource, "json": JsonSource, "gateway": GatewaySource}[connection["kind"]](
+        return {"alist": AlistSource, "json": JsonSource, "gateway": GatewaySource, "pansou": PanSouSource}[connection["kind"]](
             connection["config"]
         )
 
@@ -126,7 +134,7 @@ class Engine:
                             continue
                         break
                     for item in batch:
-                        dedup_k = item.get("ref") or item.get("path") or item.get("magnet") or item.get("name")
+                        dedup_k = item.get("ref") or item.get("path") or item.get("magnet") or item.get("share_url") or item.get("name")
                         if dedup_k and dedup_k in seen_refs:
                             continue
                         if dedup_k:
@@ -166,6 +174,8 @@ class Engine:
         item = self.store.resource(rid)
         if not item:
             raise ValueError("资源不存在，请重新搜索")
+        if item.get("format") == "share" and item.get("share_url"):
+            return item["share_url"]
         if item.get("magnet"):
             norm_mag, _ = normalize_magnet(item["magnet"])
             return norm_mag
@@ -180,6 +190,8 @@ class Engine:
             raw_magnet = source.resolve(item)
         finally:
             source.http.close()
+        if item.get("format") == "share":
+            return raw_magnet
         magnet, h = normalize_magnet(raw_magnet)
         self.store.update_resource_magnet(rid, magnet)
         with self.lock:
@@ -190,18 +202,186 @@ class Engine:
                         cached_item["info_hash"] = h
         return magnet
 
+    def tmdb_id_for(self, title, year, name=""):
+        """Strict TMDB id lookup with a persistent cache; None when no
+        API key is configured or no confident match exists."""
+        api_key = (os.environ.get("TMDB_API_KEY") or self.store.get_secret_setting("tmdb_api_key", "")).strip()
+        if not api_key or not title:
+            return None
+        haystack = f"{name} {title}"
+        is_tv = bool(
+            re.search(r"(?i)\bS\d{1,2}E\d{1,3}\b|全\s*\d+\s*集|第\s*\d+\s*季|Season\s*\d+", haystack)
+        )
+        media_type = "tv" if is_tv else "movie"
+        cache_key = f"tmdb:{media_type}:{title}:{year or ''}"
+        cached = self.store.get_setting(cache_key, "")
+        if cached:
+            return int(cached) if cached.isdigit() else None
+        from .tmdb import TmdbLookup
+
+        tmdb_id = TmdbLookup(api_key).lookup(title, year, media_type)
+        self.store.set_setting(cache_key, str(tmdb_id) if tmdb_id else "none")
+        return tmdb_id
+
     def enqueue_resource(self, rid, downloader_id=""):
         if not downloader_id:
             choices = [c for c in self.store.connections() if c["kind"] in DRIVE_KINDS and c["enabled"]]
             if choices:
-                # Prefer native p115 over cd2 if both exist
-                p115s = [c for c in choices if c["kind"] == "p115"]
-                downloader_id = (p115s[0] if p115s else choices[0])["id"]
+                # Prefer native guangya over cd2 if both exist
+                guangyas = [c for c in choices if c["kind"] == "guangya"]
+                downloader_id = (guangyas[0] if guangyas else choices[0])["id"]
         item = self.store.resource(rid)
         c = self.store.connection(downloader_id, private=True)
         if not item or not c or c["kind"] not in DRIVE_KINDS or not c["enabled"]:
-            raise ValueError("请选择有效资源和已启用的 115 连接")
-        return self.store.enqueue(item["title"], self.resolve(rid), c["id"], c["config"].get("root", "/Cue影音"))
+            raise ValueError("请选择有效资源和已启用的光鸭云盘连接")
+        if item.get("format") == "share":
+            if c["kind"] != "guangya":
+                raise ValueError("光鸭分享转存需要光鸭云盘连接，CD2 请选磁力资源")
+            return self.store.enqueue_share(
+                item["title"],
+                item["share_url"],
+                item.get("share_password", ""),
+                c["id"],
+                c["config"].get("root", "/Mediary Scout"),
+                year=item.get("year"),
+                name=item.get("name", ""),
+                tmdb_id=self.tmdb_id_for(item["title"], item.get("year"), item.get("name", "")),
+            )
+        return self.store.enqueue(
+            item["title"], self.resolve(rid), c["id"], c["config"].get("root", "/Mediary Scout"),
+            year=item.get("year"), name=item.get("name", ""),
+            tmdb_id=self.tmdb_id_for(item["title"], item.get("year"), item.get("name", "")),
+        )
+
+    def quark_client(self):
+        cookie = (os.environ.get("QUARK_COOKIE") or self.store.get_secret_setting("quark_cookie", "")).strip()
+        if not cookie:
+            raise ValueError("夸克源转存需要先绑定夸克账号（高级设置扫码或粘贴 cookie）")
+        from .quark import QuarkClient
+
+        return QuarkClient(
+            cookie,
+            on_cookie_update=lambda c: self.store.set_secret_setting("quark_cookie", c),
+        )
+
+    def submit_quark_share(self, task, remote):
+        """Quark share -> save to own Quark drive -> CDN link -> Guangya
+        direct-link offline download. The CDN link may require headers
+        Guangya cannot send; that failure surfaces as a task error."""
+        parsed = parse_quark_share_url(task["magnet"])
+        if not parsed:
+            raise ValueError("不是有效的夸克分享链接")
+        pwd_id, passcode = parsed
+        quark = self.quark_client()
+        stoken = quark.share_token(pwd_id, passcode)
+        media = quark.share_media_files(pwd_id, stoken)
+        if not media:
+            raise ValueError("夸克分享里没有找到媒体文件")
+        staging = quark.ensure_folder("Cue中转")
+        before = {i["fid"] for i in quark.list_own(staging)}
+        task_id = quark.save_share(pwd_id, stoken, media, to_pdir_fid=staging)
+        if not quark.poll_task(task_id):
+            raise ValueError("夸克转存超时，请稍后重试")
+        saved = [i for i in quark.list_own(staging) if i["fid"] not in before and not i.get("dir")]
+        if not saved:
+            # Save may have landed under a name collision; fall back to
+            # matching the share's file names.
+            names = {i.get("file_name") for i in media}
+            saved = [i for i in quark.list_own(staging) if i.get("file_name") in names and not i.get("dir")]
+        if not saved:
+            raise ValueError("夸克转存完成但未找到落盘文件")
+        try:
+            for item in saved:
+                link = quark.download_url(item["fid"])
+                self._relay_to_guangya(quark, link, item, task, remote)
+        finally:
+            try:
+                quark.delete_files([i["fid"] for i in saved])
+            except Exception:
+                pass  # staging cleanup is best-effort
+
+    def _relay_to_guangya(self, quark, link, item, task, remote):
+        """Download a Quark CDN file (headers required; Guangya's offline
+        fetcher cannot send them and gets refused — live-verified
+        2026-12-30) and upload it into the Guangya library folder."""
+        import os
+        import tempfile
+
+        name = item.get("file_name") or link["file_name"] or "relay.bin"
+        fd, tmp = tempfile.mkstemp(prefix="cue-relay-", suffix=os.path.splitext(name)[1])
+        os.close(fd)
+        try:
+            self._parallel_download(quark, link, tmp)
+            with self.lock:
+                self.store.update_task(task["id"], message="夸克文件已下载，正在上传光鸭")
+            remote.upload_file(tmp, task["folder"], name=name)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _parallel_download(quark, link, tmp, connections: int = 4):
+        """Range-parallel download; Quark CDN is slow per connection."""
+        import httpx
+
+        size = int(link.get("size") or 0)
+        headers = link["headers"]
+        if size <= 0:
+            with quark.http.stream(
+                "GET", link["url"], headers=headers,
+                timeout=httpx.Timeout(15.0, read=180.0), follow_redirects=True,
+            ) as r:
+                if r.status_code >= 300:
+                    raise ValueError(f"夸克直链下载失败（HTTP {r.status_code}）")
+                with open(tmp, "wb") as fh:
+                    for chunk in r.iter_bytes(1024 * 1024):
+                        fh.write(chunk)
+            return
+        with open(tmp, "wb") as fh:
+            fh.truncate(size)
+        seg = (size + connections - 1) // connections
+        errors: list = []
+
+        def worker(i):
+            start = i * seg
+            end = min(size - 1, start + seg - 1)
+            for attempt in range(4):
+                try:
+                    _download_segment(start, end)
+                    return
+                except Exception as exc:  # noqa: BLE001
+                    if attempt == 3:
+                        errors.append(exc)
+                    else:
+                        time.sleep(2 * (attempt + 1))
+
+        def _download_segment(start, end):
+            client = httpx.Client(
+                proxy=os.environ.get("QUARK_HTTP_PROXY") or None,
+                trust_env=False, timeout=httpx.Timeout(15.0, read=180.0),
+            )
+            with client:
+                with client.stream(
+                    "GET", link["url"],
+                    headers={**headers, "Range": f"bytes={start}-{end}"},
+                    follow_redirects=True,
+                ) as r:
+                    if r.status_code not in (200, 206):
+                        raise ValueError(f"夸克直链下载失败（HTTP {r.status_code}）")
+                    with open(tmp, "r+b") as fh:
+                        fh.seek(start)
+                        for chunk in r.iter_bytes(262144):
+                            fh.write(chunk)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(connections)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if errors:
+            raise ValueError(f"夸克直链下载失败：{errors[0]}")
 
     def tick(self):
         with self._tick_lock:
@@ -235,34 +415,39 @@ class Engine:
                 remote = self.downloader_factory(connection)
                 remote.prepare(task["folder"])
             except Exception as exc:
-                if isinstance(exc, P115AuthError):
+                if isinstance(exc, GuangyaAuthError):
                     self._report_auth_expired(str(exc))
                 if is_safe_user_error(exc):
                     msg = str(exc)
                 else:
                     msg = (
-                        "准备 115 目录失败，请检查扫码登录态与目录权限"
-                        if connection and connection.get("kind") == "p115"
+                        "准备光鸭云盘目录失败，请检查扫码登录态与目录权限"
+                        if connection and connection.get("kind") == "guangya"
                         else "准备目录失败；请检查 CD2 连接和目录权限"
                     )
                 with self.lock:
                     self.store.update_task(task["id"], status="failed", message=msg)
             else:
                 try:
-                    remote.submit(task["magnet"], task["folder"])
+                    if parse_quark_share_url(task["magnet"]) and hasattr(remote, "submit_url"):
+                        self.submit_quark_share(task, remote)
+                    elif task["magnet"].startswith("http") and hasattr(remote, "submit_share"):
+                        remote.submit_share(task["magnet"], task["folder"])
+                    else:
+                        remote.submit(task["magnet"], task["folder"])
                     with self.lock:
                         self.store.update_task(
                             task["id"], status="submitted", message="已提交到离线队列，等待远端下载"
                         )
                 except Exception as exc:
-                    if isinstance(exc, P115AuthError):
+                    if isinstance(exc, GuangyaAuthError):
                         self._report_auth_expired(str(exc))
                     if is_safe_user_error(exc):
                         with self.lock:
                             self.store.update_task(
                                 task["id"],
                                 status="failed",
-                                message=str(exc).strip() or "115 离线添加失败，请检查配额或登录状态",
+                                message=str(exc).strip() or "光鸭离线添加失败，请检查配额或登录状态",
                             )
                     else:
                         with self.lock:
@@ -307,8 +492,15 @@ class Engine:
                             fallback_from_existing = bool(files)
                         if files:
                             self._verify_retries.pop(task["id"], None)
+                            if hasattr(remote, "rename_media"):
+                                try:
+                                    renamed = remote.rename_media(task["folder"], task["title"])
+                                    if renamed:
+                                        files = renamed
+                                except Exception:
+                                    pass  # naming is cosmetic; never fail a completed task
                             done_msg = (
-                                "115 离线已完成（命中既有离线目录媒体文件）"
+                                "光鸭离线已完成（命中既有离线目录媒体文件）"
                                 if fallback_from_existing
                                 else "远端下载完成，媒体文件已验证"
                             )
@@ -338,13 +530,13 @@ class Engine:
                     elif status["status"] == "error":
                         self._verify_retries.pop(task["id"], None)
                         err_msg = (
-                            "115 离线下载失败，可稍后重试"
-                            if connection.get("kind") == "p115"
+                            "光鸭离线下载失败，可稍后重试"
+                            if connection.get("kind") == "guangya"
                             else "远端下载失败，请先处理 CD2 中的失败任务再重试"
                         )
                         self._safe_update_polled_task(task["id"], status="failed", message=err_msg)
-                except P115AuthError as exc:
-                    msg = str(exc) or "115 登录态已过期，请重新扫码绑定"
+                except GuangyaAuthError as exc:
+                    msg = str(exc) or "光鸭云盘登录态已过期，请重新扫码绑定"
                     self._report_auth_expired(msg)
                     self._safe_update_polled_task(task["id"], message=msg)
                 except Exception as exc:
@@ -612,13 +804,13 @@ class Engine:
         c = self.store.connection(downloader_id, private=True)
         if not c or c["kind"] not in DRIVE_KINDS or not c["enabled"]:
             return 0
-        root = c["config"].get("root", "/Cue影音")
+        root = c["config"].get("root", "/Mediary Scout")
         promoted = 0
         for row in self.store.watchlist():
             if row["status"] != "ready_magnet" or not row.get("best_magnet"):
                 continue
             try:
-                task = self.store.enqueue(row["title"], row["best_magnet"], downloader_id, root)
+                task = self.store.enqueue(row["title"], row["best_magnet"], downloader_id, root, year=row.get("year"), name=row.get("best_name", ""), tmdb_id=self.tmdb_id_for(row["title"], row.get("year"), row.get("best_name", "")))
                 with self.store.db() as db:
                     db.execute(
                         "UPDATE watchlist SET status='queued', task_id=? WHERE id=?",
@@ -649,7 +841,10 @@ class Engine:
     def _search_waiting_inner(self):
         drive_conns = [c for c in self.store.connections() if c["kind"] in DRIVE_KINDS and c["enabled"]]
         drive_ids = {c["id"] for c in drive_conns}
-        mode = self.store.get_setting("mode", "") or ("115" if drive_conns else "magnet")
+        mode = self.store.get_setting("mode", "")
+        if mode == "115":  # legacy setting from the 115 build
+            mode = "guangya"
+        mode = mode or ("guangya" if drive_conns else "magnet")
         magnet_mode = mode == "magnet"
         for item in self.store.watchlist():
             if self.stop_event.is_set():
@@ -667,8 +862,9 @@ class Engine:
             items_found = search_res.get("items") or []
             had_error = bool(search_res.get("errors")) and not items_found
             short_retry_ts = now - 6 * 3600 + 180
+            pool = items_found if want_auto_dl else [i for i in items_found if i.get("format") != "share"]
             candidate = choose_candidate(
-                item["title"], item["year"], items_found, allow_single_episode=False
+                item["title"], item["year"], pool, allow_single_episode=False
             )
             cur_wl = self.store.watchlist_item(item["id"])
             cur_sub = self.store.subscription(item["subscription_id"])

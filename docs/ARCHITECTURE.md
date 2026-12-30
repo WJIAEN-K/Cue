@@ -10,7 +10,7 @@ SQLite store + encrypted connections
 Single scheduler / durable task state machine
       |
 Source adapters          Downloader adapter
-AList / JSON / import    CD2 gRPC -> user's 115
+AList / JSON / import    GuangYaPan cloudcollection / CD2 gRPC
       |
 Public Douban watchlist -> baseline -> incremental watchlist -> search queue
 ```
@@ -44,5 +44,5 @@ isolated protocol tests and explicit secret-redaction handling.
 
 0.1 is the conservative vertical slice. Separate future work: configurable quality
 profiles, season/episode identity, TMDB metadata, notifications, external library
-scan, direct 115 authorization, richer connection diagnostics, authenticated
+scan, direct GuangYaPan authorization, richer connection diagnostics, authenticated
 multi-user operation. None is represented as already implemented.

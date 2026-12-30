@@ -76,7 +76,7 @@ def test_demo_mode_allows_search_and_blocks_all_private_mutations(tmp_path):
     st = client.get("/api/cue/state").json()
     assert st["demo_mode"] is True
     assert st["mode"] == "magnet"
-    assert st["has_115"] is False
+    assert st["has_guangya"] is False
 
     sr = client.get("/api/search?q=星际穿越")
     assert sr.status_code == 200
@@ -89,8 +89,8 @@ def test_demo_mode_allows_search_and_blocks_all_private_mutations(tmp_path):
 
     for method, path, payload in [
         ("POST", "/api/cue/douban", {"input": "ahbei", "enabled": True}),
-        ("POST", "/api/cue/mode", {"mode": "115", "setup_done": True}),
-        ("POST", "/api/115/qr/start", {"app": "alipaymini"}),
+        ("POST", "/api/cue/mode", {"mode": "guangya", "setup_done": True}),
+        ("POST", "/api/guangya/qr/start", {}),
         ("POST", "/api/connections", {"name": "x", "kind": "json", "config": {"url": "https://a.com"}}),
         ("POST", "/api/tasks", {"resource_id": rid}),
     ]:
@@ -162,7 +162,7 @@ def test_reverse_proxy_origin_allowed_and_cross_site_blocked(tmp_path):
     res_item = app.state.store.cache_resource(
         {
             "title": "沙丘2",
-            "name": "Dune.Part.Two.2024.2160p",
+            "name": "Dune.Part.Two.2024.2160p.中字",
             "year": 2024,
             "resolution": 2160,
             "size": 20_000_000_000,
@@ -208,17 +208,17 @@ def test_reverse_proxy_origin_allowed_and_cross_site_blocked(tmp_path):
 
 
 def test_parse_release_handles_numeric_and_scifi_year_titles():
-    r1 = parse_release("银翼杀手2049.Blade.Runner.2049.2017.2160p.BluRay.x265.torrent")
+    r1 = parse_release("银翼杀手2049.Blade.Runner.2049.2017.2160p.BluRay.x265.中字.torrent")
     assert r1["year"] == 2017
     assert r1["resolution"] == 2160
     assert choose_candidate("银翼杀手 2049", 2017, [r1]) is not None
 
-    r2 = parse_release("1917.2019.2160p.UHD.BluRay.x265.torrent")
+    r2 = parse_release("1917.2019.2160p.UHD.BluRay.x265.中字.torrent")
     assert r2["title"] == "1917"
     assert r2["year"] == 2019
     assert choose_candidate("1917", 2019, [r2]) is not None
 
-    r3 = parse_release("2048.奥本海默.Oppenheimer.2023.2160p.BluRay.torrent")
+    r3 = parse_release("2048.奥本海默.Oppenheimer.2023.2160p.BluRay.中字.torrent")
     assert r3["year"] == 2023
     assert "奥本海默" in r3["title"]
     assert choose_candidate("奥本海默", 2023, [r3]) is not None
@@ -229,13 +229,13 @@ def test_deleting_or_cancelling_task_releases_watchlist_and_promotes_ready_magne
     store = app.state.store
     engine = app.state.engine
     drive = store.save_connection(
-        {"name": "115", "kind": "p115", "config": {"cookie": "UID=1_A_1", "root": "/Cue影音"}}
+        {"name": "光鸭云盘", "kind": "guangya", "config": {"access_token": "tok", "root": "/Cue影音"}}
     )
     sub = store.save_subscription({"name": "豆瓣", "user_id": "u1", "statuses": ["wish"], "initialized": True})
     engine.ingest(sub["id"], [{"subject_id": "100", "title": "星际穿越", "year": 2014}])
     wl = store.watchlist()[0]
 
-    # Simulate ready_magnet promoted when switching to 115
+    # Simulate ready_magnet promoted when switching to GuangYaPan
     mag = "magnet:?xt=urn:btih:" + "4d" * 20
     with store.db() as db:
         db.execute("UPDATE watchlist SET status='ready_magnet', best_magnet=? WHERE id=?", (mag, wl["id"]))

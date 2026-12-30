@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import os
 import subprocess
 import sys
@@ -36,7 +37,7 @@ from cinebridge.core import (
     normalize_magnet,
 )
 from cinebridge.engine import Engine
-from cinebridge.p115 import P115Direct
+from cinebridge.guangya import GuangyaDirect
 
 MAG_HEX_A = "a1" * 20
 MAG_A = f"magnet:?xt=urn:btih:{MAG_HEX_A}"
@@ -128,7 +129,7 @@ def test_demo_viewer_ip_forwarding_in_memory_cache_and_shortcut_cap(tmp_path, mo
                         "items": [
                             {
                                 "title": "沙丘2",
-                                "name": "Dune.Part.Two.2024.2160p",
+                                "name": "Dune.Part.Two.2024.2160p.中字",
                                 "year": 2024,
                                 "resolution": 2160,
                                 "ref": "demo-ref-1",
@@ -261,21 +262,21 @@ def test_douban_302_sec_backoff_no_auto_rollback_and_tombstone_tolerance(tmp_pat
 
 def test_bilingual_single_letter_digit_titles_cjk_boundaries_and_single_episode_guard(tmp_path):
     bilingual_matrix = [
-        ("寂静之地", 2018, "寂静之地.A.Quiet.Place.2018.2160p.UHD.BluRay.x265"),
-        ("美丽心灵", 2001, "美丽心灵.A.Beautiful.Mind.2001.2160p.UHD.BluRay"),
-        ("我是传奇", 2007, "我是传奇.I.Am.Legend.2007.2160p.UHD.BluRay"),
-        ("机械公敌", 2004, "机械公敌.I.Robot.2004.2160p.BluRay"),
-        ("V字仇杀队", 2005, "V字仇杀队.V.for.Vendetta.2005.2160p.UHD.BluRay"),
-        ("X战警", 2000, "X战警.X-Men.2000.2160p.UHD.BluRay"),
-        ("十二怒汉", 1957, "十二怒汉.12.Angry.Men.1957.2160p.UHD.BluRay"),
-        ("三体", 2024, "三体.3.Body.Problem.S01.2024.2160p.WEB-DL"),
-        ("人工智能", 2001, "人工智能.A.I.Artificial.Intelligence.2001.1080p.BluRay"),
-        ("心灵奇旅", 2020, "1523.心灵奇旅：A.Soul.2020.2160p"),
-        ("100%狼", 2020, "100%狼.100%.Wolf.2020.1080p"),
+        ("寂静之地", 2018, "寂静之地.A.Quiet.Place.2018.2160p.UHD.BluRay.x265中字"),
+        ("美丽心灵", 2001, "美丽心灵.A.Beautiful.Mind.2001.2160p.UHD.BluRay中字"),
+        ("我是传奇", 2007, "我是传奇.I.Am.Legend.2007.2160p.UHD.BluRay中字"),
+        ("机械公敌", 2004, "机械公敌.I.Robot.2004.2160p.BluRay中字"),
+        ("V字仇杀队", 2005, "V字仇杀队.V.for.Vendetta.2005.2160p.UHD.BluRay中字"),
+        ("X战警", 2000, "X战警.X-Men.2000.2160p.UHD.BluRay中字"),
+        ("十二怒汉", 1957, "十二怒汉.12.Angry.Men.1957.2160p.UHD.BluRay中字"),
+        ("三体", 2024, "三体.3.Body.Problem.S01.2024.2160p.WEB-DL中字"),
+        ("人工智能", 2001, "人工智能.A.I.Artificial.Intelligence.2001.1080p.BluRay中字"),
+        ("心灵奇旅", 2020, "1523.心灵奇旅：A.Soul.2020.2160p中字"),
+        ("100%狼", 2020, "100%狼.100%.Wolf.2020.1080p中字"),
         ("沙丘2", 2024, "沙丘2.2160p中字.mkv"),
-        ("奥本海默", 2023, "奥本海默.4K蓝光原盘"),
-        ("黑镜_第七季", 2025, "黑镜.Black.Mirror.S07.2025.2160p"),
-        ("绝命毒师 第五季", 2012, "绝命毒师.Breaking.Bad.S01-S05.2008.1080p.BluRay"),
+        ("奥本海默", 2023, "奥本海默.4K蓝光原盘中字"),
+        ("黑镜_第七季", 2025, "黑镜.Black.Mirror.S07.2025.2160p中字"),
+        ("绝命毒师 第五季", 2012, "绝命毒师.Breaking.Bad.S01-S05.2008.1080p.BluRay中字"),
     ]
     for target_title, yr, release_name in bilingual_matrix:
         cand = parse_release(release_name)
@@ -324,7 +325,7 @@ def test_bilingual_single_letter_digit_titles_cjk_boundaries_and_single_episode_
     store.cache_resource(
         {
             "title": "幕府将军 第一季 全10集",
-            "name": "幕府将军.Shogun.S01全10集.2024.2160p.WEB-DL",
+            "name": "幕府将军.Shogun.S01全10集.2024.2160p.WEB-DL.中字",
             "year": 2024,
             "resolution": 2160,
             "magnet": full_pack_mag,
@@ -392,7 +393,7 @@ def test_shortcut_numeric_titles_no_blind_fallback_binary_guard_and_async_nonblo
     store.cache_resource(
         {
             "title": "1917",
-            "name": "1917.2019.2160p.UHD.BluRay.x265",
+            "name": "1917.2019.2160p.UHD.BluRay.x265.中字",
             "year": 2019,
             "resolution": 2160,
             "size": 22_000_000_000,
@@ -413,7 +414,7 @@ def test_shortcut_numeric_titles_no_blind_fallback_binary_guard_and_async_nonblo
     body_1917 = r_1917.json()
     assert body_1917["ok"] is True
     assert body_1917["magnet"] == MAG_A
-    assert "尚未连接 115" in body_1917["message"]
+    assert "尚未连接光鸭云盘" in body_1917["message"]
 
     # 2) Unavailable film with "IMAX" on screen MUST NOT blind-fallback to "IMAX 演示片"
     r_miss = client.post(
@@ -463,62 +464,62 @@ def test_shortcut_numeric_titles_no_blind_fallback_binary_guard_and_async_nonblo
     asyncio.run(verify_nonblocking())
 
 
-def test_p115_unbind_releases_inflight_watchlist_10008_completion_and_corrupt_conn(tmp_path):
+
+def test_guangya_unbind_releases_inflight_watchlist_existing_completion_and_corrupt_conn(tmp_path):
     assert normalize_cloud_path(" /Cue影音/4K电影/ ") == "/Cue影音/4K电影"
     assert normalize_cloud_path("///") == "/"
 
-    # 1) P115Direct multi-page (<30 items/page) polling + errcode 10008 existing file_id completion
-    def p115_handler(req: httpx.Request) -> httpx.Response:
-        url = str(req.url)
-        if "ct=offline&ac=space" in url:
-            return httpx.Response(200, json={"sign": "s", "time": 1700000000})
-        if "ac=task_lists" in url:
-            body = req.content.decode()
-            if "page=1" in body:
-                # 15 tasks (< 30) on page 1 with page_count=2
-                others = [{"info_hash": f"{i:040x}", "status": 1, "percentDone": 10} for i in range(15)]
-                return httpx.Response(200, json={"state": True, "page_count": 2, "tasks": others})
-            return httpx.Response(
-                200,
-                json={
-                    "state": True,
-                    "page_count": 2,
-                    "tasks": [
-                        {
-                            "info_hash": MAG_HEX_A,
-                            "status": 2,
-                            "percentDone": 100,
-                            "file_id": "777",
-                        }
-                    ],
-                },
-            )
-        if "webapi.115.com/files/add" in url:
-            return httpx.Response(200, json={"state": True, "cid": "500"})
-        if "webapi.115.com/files" in url:
-            cid = req.url.params.get("cid")
-            if cid == "777":
-                return httpx.Response(
-                    200,
-                    json={"state": True, "data": [{"n": "Existing10008.mkv", "fid": "f1", "s": 88888}]},
-                )
-            return httpx.Response(200, json={"state": True, "data": []})
-        if "ac=add_task_url" in url:
-            return httpx.Response(200, json={"state": False, "errno": 10008, "error_msg": "任务已存在"})
-        raise AssertionError(f"Unexpected 115 URL: {url}")
+    # 1) GuangyaDirect cursor-paginated task polling + duplicate-task idempotency
+    #    + completion verified through the already-downloaded folder.
+    dirs = {"": [], "777": [
+        {"fileName": "Existing.mkv", "fileId": "f1", "fileSize": 88888, "resType": 1},
+    ]}
+    seq = {"n": 0}
 
-    p_http = httpx.Client(transport=httpx.MockTransport(p115_handler))
+    def guangya_handler(req: httpx.Request) -> httpx.Response:
+        url = str(req.url)
+        body = json.loads(req.content or b"{}")
+        if "get_file_list" in url:
+            rows = dirs.get(body.get("parentId", ""), [])
+            return httpx.Response(200, json={"code": 0, "msg": "success",
+                "data": {"total": len(rows), "list": rows}})
+        if "create_dir" in url:
+            seq["n"] += 1
+            fid = f"dir{seq['n']}"
+            dirs.setdefault(body["parentId"], []).append(
+                {"fileName": body["dirName"], "fileId": fid, "fileSize": 0, "resType": 2})
+            dirs.setdefault(fid, [])
+            return httpx.Response(200, json={"code": 0, "msg": "success",
+                "data": {"fileId": fid, "fileName": body["dirName"], "resType": 2}})
+        if "resolve_res" in url:
+            return httpx.Response(200, json={"code": 0, "msg": "success", "data": {
+                "url": body["url"], "btResInfo": {"fileName": "沙丘2", "subfiles": []}}})
+        if "create_task" in url:
+            return httpx.Response(200, json={"code": 1, "msg": "任务已存在", "data": {}})
+        if "list_task" in url:
+            if not body.get("cursor"):
+                others = [{"taskId": str(i), "status": 1, "progress": 10,
+                           "res": f"magnet:?xt=urn:btih:{i:040x}"} for i in range(15)]
+                return httpx.Response(200, json={"code": 0, "msg": "success",
+                    "data": {"total": 16, "cursor": "page2", "list": others}})
+            return httpx.Response(200, json={"code": 0, "msg": "success", "data": {
+                "total": 16, "cursor": "", "list": [{
+                    "taskId": "dup", "status": 2, "progress": 100,
+                    "res": MAG_A, "fileId": "777"}]}})
+        raise AssertionError(f"Unexpected GuangYaPan URL: {url}")
+
+    p_http = httpx.Client(transport=httpx.MockTransport(guangya_handler))
     app = create_app(tmp_path, worker=False, use_default_source=False)
     store = app.state.store
     engine = app.state.engine
-    engine.downloader_factory = lambda c: P115Direct(c["config"], http=p_http)
+    engine.downloader_factory = lambda c: GuangyaDirect(c["config"], http=p_http)
 
     conn = store.save_connection(
         {
-            "id": "p115-direct",
-            "name": "115",
-            "kind": "p115",
-            "config": {"cookie": "UID=1_A1_1; CID=x; SEID=y", "root": "/Cue影音/"},
+            "id": "guangya-direct",
+            "name": "光鸭云盘",
+            "kind": "guangya",
+            "config": {"access_token": "tok", "root": "/Cue影音/"},
         }
     )
     assert conn["config"]["root"] == "/Cue影音"
@@ -527,9 +528,9 @@ def test_p115_unbind_releases_inflight_watchlist_10008_completion_and_corrupt_co
     engine.tick()
     done_task = store.task(t_dup["id"])
     assert done_task["status"] == "completed"
-    assert any("Existing10008.mkv" in f for f in done_task["files"])
+    assert any("Existing.mkv" in f for f in done_task["files"])
 
-    # 2) Unbinding 115 cancels in-flight downloading tasks and unlocks watchlist items
+    # 2) Unbinding GuangYaPan cancels in-flight tasks and unlocks watchlist items
     sub = store.save_subscription(
         {
             "name": "豆瓣",
@@ -548,12 +549,12 @@ def test_p115_unbind_releases_inflight_watchlist_10008_completion_and_corrupt_co
         db.execute("UPDATE watchlist SET status='queued', task_id=? WHERE id=?", (t_inflight["id"], wl["id"]))
 
     client = TestClient(app)
-    assert client.delete("/api/cue/115").status_code == 200
+    assert client.delete("/api/cue/guangya").status_code == 200
     assert store.task(t_inflight["id"])["status"] == "cancelled"
     assert store.watchlist()[0]["status"] == "baseline"
     assert store.watch_item(wl["id"])["status"] == "waiting"
 
-    # 3) Corrupt ciphertext row in connections does NOT crash /api/cue/state or /api/diagnostics
+    # 3) Corrupt ciphertext row in connections does NOT crash state/diagnostics
     with store.write_db() as db:
         db.execute(
             "INSERT INTO connections(id,name,kind,config,enabled) VALUES ('bad1','Corrupt','gateway','not-fernet',1)"
@@ -640,29 +641,29 @@ def test_cd2_recursive_prepare_and_cli_missing_file_message(tmp_path):
     assert "无法连接本地服务" not in r_cli.stderr
 
 
-def test_p115_auth_expiry_html_redirect_reporting_and_poster_zero_byte_self_heal(tmp_path, monkeypatch):
+def test_guangya_auth_expiry_html_reporting_and_poster_zero_byte_self_heal(tmp_path, monkeypatch):
     from cinebridge import connectors
 
-    # 1) 115 returning HTML login page on expired cookie reports clean P115AuthError, never JSONDecodeError
+    # 1) GuangYaPan returning HTML on expired token reports a clean auth error, never JSONDecodeError
     def html_login_handler(req: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text="<html>Please login</html>", headers={"content-type": "text/html"})
 
     app = create_app(tmp_path, worker=False, use_default_source=False)
     store = app.state.store
     engine = app.state.engine
-    engine.downloader_factory = lambda c: P115Direct(
+    engine.downloader_factory = lambda c: GuangyaDirect(
         c["config"], http=httpx.Client(transport=httpx.MockTransport(html_login_handler))
     )
     conn = store.save_connection(
-        {"name": "115", "kind": "p115", "config": {"cookie": "UID=1_A1_1", "root": "/Cue影音"}}
+        {"name": "光鸭云盘", "kind": "guangya", "config": {"access_token": "tok", "root": "/Cue影音"}}
     )
     t = store.enqueue("沙丘2", MAG_A, conn["id"], "/Cue影音")
     store.update_task(t["id"], status="downloading")
     engine.tick()
     polled = store.task(t["id"])
-    assert "115 登录态" in polled["message"]
+    assert "光鸭云盘登录态" in polled["message"]
     assert "Expecting value" not in polled["message"]
-    assert any("115 登录态" in e["message"] for e in store.events())
+    assert any("光鸭云盘登录态" in e["message"] for e in store.events())
 
     # 2) 0-byte corrupted poster file on disk self-heals on next GET /api/posters/{id}
     jpeg_bytes = b"\xff\xd8\xff\xe0" + b"x" * 64

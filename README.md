@@ -21,7 +21,7 @@
 
 - **开箱即搜，免 PT 邀请码免配索引器**：打开即见 120Hz 弹簧物理 3D 弧形海报流舞台与搜索栏，自动解析 `4K UHD`、`REMUX 无损原盘`、`杜比视界 (Dolby Vision)`、`杜比全景声 (Atmos)`、`HDR10+`、`中文字幕` 结构化标签与体积；高阶玩家也可随时接入私有 AList / OpenList / JSON 源。
 - **豆瓣「想看」无感自动追更**：填入豆瓣主页链接（首次仅建立历史基线，不误下旧片），之后手机刷豆瓣点一下「想看」，后台自动挑选最优 4K 版本入库。
-- **115 网盘原生扫码离线秒存**：手机 115 App 扫码直连自动创建离线下载任务，配合飞牛影视、极影视、绿联影视中心、VidHub、Infuse、Emby、Jellyfin、Plex 自动刮削中文海报墙、演职员表与字幕。
+- **光鸭云盘原生扫码离线秒存**：手机光鸭云盘 App 扫码直连自动创建云添加（离线下载）任务，配合飞牛影视、极影视、绿联影视中心、VidHub、Infuse、Emby、Jellyfin、Plex 自动刮削中文海报墙、演职员表与字幕。注意：光鸭免费版每日云添加次数与高速流量有额度限制，超额后任务会失败并在 Cue 中显示原因。
 - **无 NAS / 无网盘同样可用**：一键切换为「纯复制磁力」模式，直接输出去重后的高清磁力链接交由本地 qBittorrent、Transmission、Aria2 或迅雷下载。
 
 ---
@@ -33,7 +33,8 @@ Cue 负责「自动发现新片 + 优选 4K 片源 + 推入存储目录」，与
 - **成品 NAS 系统**：飞牛 NAS（fnOS）、极空间（ZSpace ZOS，如 Z4Pro / Z423 / Z2Ultra 等支持 Docker 机型）、绿联 NAS（UGREEN NASync / UGOS Pro，如 DXP4800 系列）、群晖（Synology DSM）、威联通（QNAP QTS）、铁威马（TerraMaster TOS）。
 - **自组 NAS、软路由与电脑**：macOS（Apple Silicon / Intel）、Windows 10 / 11、Linux（Ubuntu / Debian）、Unraid、TrueNAS Scale、CasaOS、1Panel、Proxmox VE（PVE）、iStoreOS / OpenWrt 软路由、N100 迷你主机、Mac mini。
 - **海报墙刮削与播放软件**：飞牛影视（FnMovie）、极空间极影视、绿联影视中心、VidHub（Android TV 安卓电视 / Apple TV / iOS / macOS）、Infuse（Apple TV / iPhone / iPad / Mac）、Emby、Jellyfin、Plex、Kodi、网易爆米花（Filmly）。
-- **存储与下载方式**：115 网盘 / 115 生活（扫码直连离线下载）、CloudDrive2（CD2）挂载目录、本地硬盘直下（qBittorrent / Aria2 / Transmission / 迅雷）。
+- **PanSou 搜片源（可选）**：在高级设置里添加 PanSou 实例地址（自建或公共实例），搜索会合并 PanSou 结果；其中光鸭分享链可直接**转存**（秒存、不占云添加额度），磁力走离线添加。注意公共 PanSou 实例以夸克/115 分享为主，光鸭分享较少，自建并配置频道效果更好。
+- **存储与下载方式**：光鸭云盘（扫码直连云添加离线下载）、CloudDrive2（CD2）挂载目录、本地硬盘直下（qBittorrent / Aria2 / Transmission / 迅雷）。
 
 ```mermaid
 flowchart LR
@@ -48,8 +49,8 @@ flowchart LR
         C2["4K / 杜比视界 / 原盘优选与 InfoHash 去重"]
     end
 
-    subgraph OUT_A["路线 A：115 网盘 + 海报墙直链秒播（推荐）"]
-        A1["115 网盘原生扫码离线入库"]
+    subgraph OUT_A["路线 A：光鸭云盘 + 海报墙直链秒播（推荐）"]
+        A1["光鸭云盘原生扫码离线入库"]
         A2["飞牛影视 / 极影视 / 绿联影视 / VidHub / Infuse / Jellyfin"]
         A3["电视 / 投影仪 / Apple TV / 平板 4K 秒播"]
     end
@@ -160,19 +161,19 @@ docker run -d \
 ### 首次打开只需配两步
 
 1. **绑定豆瓣「想看」**：粘贴你的豆瓣个人主页链接（支持网页 URL、手机豆瓣 App 分享文本或豆瓣 ID），也可跳过直接当搜片台使用。
-2. **选择影片去向**：有 115 网盘选「扫码绑定 115」（默认存入 `/Cue影音`）；无网盘选「纯复制磁力」。
+2. **选择影片去向**：有光鸭云盘选「扫码绑定光鸭」（默认存入 `/Cue影音`）；无网盘选「纯复制磁力」。
 
 ![Cue 本地设置与双模式引导](./docs/assets/preview-settings-setup.webp)
 
 ### 怎么把网盘接进海报墙播放器
 
-Cue 负责把电影自动塞进你 115 网盘的指定文件夹（默认 `/Cue影音`），播放端只需要把这个目录挂进你的影视软件即可出海报墙：
+Cue 负责把电影自动塞进你光鸭云盘的指定文件夹（默认 `/Cue影音`），播放端只需要把这个目录挂进你的影视软件即可出海报墙。光鸭云盘支持 WebDAV（在光鸭 App / 网页端开启并获取地址与凭据），NAS 与播放器都可通过 WebDAV 或 OpenList / CloudDrive2 挂载：
 
-- **飞牛 NAS（fnOS）**：在飞牛「**文件管理 → 远程挂载 → 挂载网盘 → 115 生活**」扫码挂上同一个 115 账号（无需装 CloudDrive2）→ 打开「**飞牛影视**」添加媒体库，路径直接选远程挂载下的 `/Cue影音` 并开启媒体库定时扫描，新片入库后自动刮削海报墙并走 115 直链播放（注意只挂 `/Cue影音` 专用目录，不要把整个网盘根目录全挂进去扫）。
-- **极空间 NAS（ZOS）**：在极空间系统网盘挂载（或 Docker 部署 CloudDrive2）挂上 115 网盘 → 打开「**极影视**」添加对应 `/Cue影音` 路径即可自动刮削海报墙播放。
-- **绿联 NAS（UGOS Pro）**：在 Docker 中通过 OpenList / AList 或 CloudDrive2 挂载 115 `/Cue影音`（或生成 `.strm` 本地索引目录）→ 打开绿联「**影视中心**」将该目录加入媒体库自动刮削播放。
-- **没有 NAS（只有安卓电视 / Apple TV / 投影仪 / 平板）**：用家里电脑跑 Cue 负责往 115 里离线塞片（不占电脑本地硬盘）→ 电视或盒子上直接装 **VidHub TV 版**（Apple TV / iPad 也可装 **VidHub** 或 **Infuse**），在播放器里直接登录挂载 115 的 `/Cue影音` 文件夹，不用买 NAS 也能直接出海报墙播 4K 原盘。
-- **群晖 / 威联通 / Unraid**：用 CloudDrive2 将 115 映射为本地目录后，在 Emby / Jellyfin / Plex 媒体库中添加该目录即可。
+- **飞牛 NAS（fnOS）**：在飞牛「**文件管理 → 远程挂载**」用 WebDAV 挂上光鸭云盘（或用 Docker 部署 OpenList / CloudDrive2 挂载）→ 打开「**飞牛影视**」添加媒体库，路径选挂载下的 `/Cue影音` 并开启媒体库定时扫描，新片入库后自动刮削海报墙（注意只挂 `/Cue影音` 专用目录，不要把整个网盘根目录全挂进去扫）。
+- **极空间 NAS（ZOS）**：用系统远程挂载 WebDAV（或 Docker 部署 OpenList / CloudDrive2）挂上光鸭云盘 → 打开「**极影视**」添加对应 `/Cue影音` 路径即可自动刮削海报墙播放。
+- **绿联 NAS（UGOS Pro）**：在 Docker 中通过 OpenList / AList 或 CloudDrive2 挂载光鸭 `/Cue影音`（或生成 `.strm` 本地索引目录）→ 打开绿联「**影视中心**」将该目录加入媒体库自动刮削播放。
+- **没有 NAS（只有安卓电视 / Apple TV / 投影仪 / 平板）**：用家里电脑跑 Cue 负责往光鸭里离线塞片（不占电脑本地硬盘）→ 电视或盒子上装 **VidHub TV 版**（Apple TV / iPad 也可装 **VidHub** 或 **Infuse**），在播放器里用 WebDAV 挂载光鸭的 `/Cue影音` 文件夹，不用买 NAS 也能直接出海报墙播 4K 原盘。
+- **群晖 / 威联通 / Unraid**：用 CloudDrive2 / OpenList 将光鸭映射为本地目录后，在 Emby / Jellyfin / Plex 媒体库中添加该目录即可。
 
 ---
 
@@ -206,9 +207,9 @@ Cue 采用纯 Python（FastAPI + SQLite + 原生无构建前端）极简架构�
 ## 常见问题
 
 - **极空间、绿联、群晖、威联通 NAS 能用吗？**
-  能用。只要你的 NAS 机型支持 Docker（例如极空间 Z4Pro / Z423 / Z2Ultra、绿联 DXP 系列、群晖 Plus 系列等），都可以直接用上面的 Docker Compose 配置 24 小时常驻运行 Cue；如果是早期不支持 Docker 的入门 ARM 型号，也可以在电脑上跑 Cue 往 115 里收片，NAS 只负责挂载 115 刮削播放。
-- **没有买 NAS，只有一台安卓智能电视和 115 网盘能玩吗？**
-  完全可以。拿家里的电脑跑 Cue（平时关机也没事，想收片时开一下，走 115 云端离线完全不占电脑硬盘），安卓电视上装个 **VidHub TV 版** 直接扫码挂载 115 里的 `/Cue影音` 目录，就能直接出海报墙播 4K 杜比视界原盘。
+  能用。只要你的 NAS 机型支持 Docker（例如极空间 Z4Pro / Z423 / Z2Ultra、绿联 DXP 系列、群晖 Plus 系列等），都可以直接用上面的 Docker Compose 配置 24 小时常驻运行 Cue；如果是早期不支持 Docker 的入门 ARM 型号，也可以在电脑上跑 Cue 往光鸭里收片，NAS 只负责挂载光鸭刮削播放。
+- **没有买 NAS，只有一台安卓智能电视和光鸭云盘能玩吗？**
+  完全可以。拿家里的电脑跑 Cue（平时关机也没事，想收片时开一下，走光鸭云端离线完全不占电脑硬盘），安卓电视上装个 **VidHub TV 版** 用 WebDAV 挂载光鸭里的 `/Cue影音` 目录，就能直接出海报墙播 4K 杜比视界原盘。
 - **家里宽带没有公网 IP，能自动监测豆瓣「想看」吗？**
   可以。Cue 采用本地主动出站轮询机制，纯内网运行无需公网 IP、无需内网穿透或路由器端口映射。
 - **首次填入豆瓣主页，会把以前点的几百部「想看」一口气全下载吗？**
@@ -220,7 +221,7 @@ Cue 采用纯 Python（FastAPI + SQLite + 原生无构建前端）极简架构�
 
 ## 隐私与安全
 
-- 所有 115 登录态、私有源凭据与观影记录 `100%` 仅保存在你自己的设备本地数据目录（默认 `~/.local/share/cinebridge` 或容器 `/data`），经本机随机密钥 `Fernet (AES-128-CBC + HMAC-SHA256)` 加密存储。
+- 所有光鸭云盘登录令牌、私有源凭据与观影记录 `100%` 仅保存在你自己的设备本地数据目录（默认 `~/.local/share/cinebridge` 或容器 `/data`），经本机随机密钥 `Fernet (AES-128-CBC + HMAC-SHA256)` 加密存储。
 - **局域网免密与外网自动挡门**：本机、家庭局域网与 Tailscale 组网默认零密码直开；来自公网 IP 或外部域名的远程访问默认自动拦截保护，如需远程使用可在局域网「设置 → 外网访问保护」开启个人访问密码。
 - 零遥测、零个人数据上传。安全策略详见 [`SECURITY.md`](./SECURITY.md)。
 

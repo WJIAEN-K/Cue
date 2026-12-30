@@ -166,7 +166,7 @@ def test_frontend_shortcut_url_prefers_window_origin_and_appends_endpoint(tmp_pa
     app.state.store.cache_resource(
         {
             "title": "沙丘2",
-            "name": "Dune.Part.Two.2024.2160p",
+            "name": "Dune.Part.Two.2024.2160p.中字",
             "year": 2024,
             "resolution": 2160,
             "magnet": MAG_DUNE,
@@ -287,7 +287,7 @@ def test_lan_password_setup_external_401_unlock_cookie_rotation_and_shortcut_key
     store.cache_resource(
         {
             "title": "星际穿越",
-            "name": "Interstellar.2014.2160p.UHD.BluRay.x265",
+            "name": "Interstellar.2014.2160p.UHD.BluRay.x265.中字",
             "year": 2014,
             "resolution": 2160,
             "magnet": MAG_DUNE,

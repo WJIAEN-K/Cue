@@ -233,7 +233,7 @@ def is_safe_user_error(exc: BaseException) -> bool:
     )
 
 
-def normalize_cloud_path(raw: str, default: str = "/Cue影音") -> str:
+def normalize_cloud_path(raw: str, default: str = "/Mediary Scout") -> str:
     val = str(raw if raw is not None else "").strip()
     if not val:
         val = default
@@ -241,6 +241,40 @@ def normalize_cloud_path(raw: str, default: str = "/Cue影音") -> str:
         raise ValueError("目标目录须为合法的绝对云盘路径")
     stripped = val.strip("/")
     return "/" if not stripped else posixpath.normpath("/" + stripped)
+
+
+
+_GUANGYA_SHARE_RE = re.compile(r"^https?://(?:www\.)?guangyapan\.com/s/([0-9A-Za-z_-]+)/?(?:\?|$)")
+
+
+def parse_guangya_share_url(url: str) -> tuple[str, str] | None:
+    """Parse a GuangYaPan share link into (share_id, extract_code).
+
+    The share id is the whole path segment after /s/ (splitting on "_" is
+    rejected by the API); the extract code rides in ?pwd= / ?code=.
+    """
+    no_fragment = (url or "").split("#")[0]
+    m = _GUANGYA_SHARE_RE.match(no_fragment)
+    if not m:
+        return None
+    query = no_fragment.split("?", 1)[1] if "?" in no_fragment else ""
+    params = dict(pair.split("=", 1) for pair in query.split("&") if "=" in pair)
+    code = params.get("pwd") or params.get("code") or params.get("password") or ""
+    return m.group(1), unquote(code)
+
+
+_QUARK_SHARE_RE = re.compile(r"\s*(?:https?://)?pan\.quark\.cn/s/([0-9a-zA-Z]+)(?:[?#]([^#]*))?")
+
+
+def parse_quark_share_url(url: str) -> tuple[str, str] | None:
+    """Parse a Quark share link into (pwd_id, passcode)."""
+    m = _QUARK_SHARE_RE.match(url or "")
+    if not m:
+        return None
+    query = m.group(2) or ""
+    params = dict(pair.split("=", 1) for pair in query.split("&") if "=" in pair)
+    code = params.get("pwd") or params.get("passcode") or ""
+    return m.group(1), unquote(code)
 
 
 def normalize_magnet(value: str) -> tuple[str, str]:
@@ -546,6 +580,23 @@ class Store:
         with self.db() as db:
             db.execute("INSERT OR REPLACE INTO settings(key,value) VALUES (?,?)", (key, str(value)))
 
+    def set_secret_setting(self, key, value):
+        """Store a credential setting encrypted with the local master key."""
+        if value:
+            value = "enc:" + self.cipher.encrypt(str(value).encode()).decode()
+        self.set_setting(key, value)
+
+    def get_secret_setting(self, key, default=""):
+        raw = self.get_setting(key, "")
+        if not raw:
+            return default
+        if raw.startswith("enc:"):
+            try:
+                return self.cipher.decrypt(raw[4:].encode()).decode()
+            except Exception:
+                return default
+        return raw
+
     def all_settings(self):
         with self.db() as db:
             return {r[0]: r[1] for r in db.execute("SELECT key,value FROM settings")}
@@ -622,7 +673,7 @@ class Store:
 
         cid = obj.get("id") or uuid.uuid4().hex
         kind = obj["kind"]
-        if kind not in ("alist", "json", "cd2", "gateway", "p115"):
+        if kind not in ("alist", "json", "cd2", "gateway", "guangya", "pansou"):
             raise ValueError("未知连接类型")
         with self.write_db() as db:
             config = dict(obj.get("config", {}))
@@ -630,18 +681,18 @@ class Store:
                 old_row = db.execute("SELECT * FROM connections WHERE id=?", (cid,)).fetchone()
                 old = self._decode_connection(old_row, private=True) if old_row else None
                 if old and not old.get("broken") and old["kind"] == kind:
-                    if kind == "p115":
-                        for field in ("cookie", "account", "uid"):
+                    if kind == "guangya":
+                        for field in ("access_token", "refresh_token", "account", "uid", "client_id", "device_id", "token_expires_at"):
                             if not config.get(field):
                                 config[field] = old["config"].get(field, "")
                     else:
                         for field in ("token",) if kind == "gateway" else ("token", "username", "password"):
                             if not config.get(field):
                                 config[field] = old["config"].get(field, "")
-            if kind == "p115":
-                if not config.get("cookie"):
-                    raise ValueError("请先用 115 App 扫码登录")
-                config["root"] = normalize_cloud_path(config.get("root"), default="/Cue影音")
+            if kind == "guangya":
+                if not config.get("access_token") and not config.get("refresh_token"):
+                    raise ValueError("请先用光鸭云盘 App 扫码登录")
+                config["root"] = normalize_cloud_path(config.get("root"), default="/Mediary Scout")
             else:
                 url = urlsplit(config.get("url", ""))
                 if (
@@ -654,7 +705,7 @@ class Store:
                     raise ValueError("连接地址须为 HTTP(S)，凭据请填写在令牌字段")
                 if kind == "gateway" and (url.scheme != "https" or url.query or set(config) - {"url", "token"}):
                     raise ValueError("云端网关须使用 HTTPS，仅填写网关地址和访问令牌")
-                if kind in ("alist", "cd2") and url.query:
+                if kind in ("alist", "cd2", "pansou") and url.query:
                     raise ValueError("服务地址不能包含查询参数")
                 if kind == "cd2" and "root" in config:
                     config["root"] = normalize_cloud_path(config.get("root"), default="/")
@@ -664,6 +715,22 @@ class Store:
                 "name=excluded.name,kind=excluded.kind,config=excluded.config,enabled=excluded.enabled",
                 (cid, obj["name"][:100], kind, encrypted, int(obj.get("enabled", True))),
             )
+            saved_row = db.execute("SELECT * FROM connections WHERE id=?", (cid,)).fetchone()
+        return self._decode_connection(saved_row, private=False)
+
+    def update_connection_config(self, cid, updates):
+        """Merge credential updates (e.g. rotated GuangYaPan tokens) into a connection."""
+        with self.write_db() as db:
+            row = db.execute("SELECT * FROM connections WHERE id=?", (cid,)).fetchone()
+            if not row:
+                return None
+            conn = self._decode_connection(row, private=True)
+            if conn.get("broken"):
+                return None
+            cfg = dict(conn["config"])
+            cfg.update({k: str(v) for k, v in updates.items() if v not in (None, "")})
+            encrypted = self.cipher.encrypt(json.dumps(cfg).encode()).decode()
+            db.execute("UPDATE connections SET config=? WHERE id=?", (encrypted, cid))
             saved_row = db.execute("SELECT * FROM connections WHERE id=?", (cid,)).fetchone()
         return self._decode_connection(saved_row, private=False)
 
@@ -685,7 +752,12 @@ class Store:
             return out
         if not private:
             out["has_token"] = bool(out["config"].pop("token", None))
-            out["has_cookie"] = bool(out["config"].pop("cookie", None))
+            _access = out["config"].pop("access_token", None)
+            _refresh = out["config"].pop("refresh_token", None)
+            out["has_cookie"] = bool(_access or _refresh)
+            out["config"].pop("client_id", None)
+            out["config"].pop("device_id", None)
+            out["config"].pop("token_expires_at", None)
             out["has_login"] = bool(out["config"].pop("username", None))
             out["config"].pop("password", None)
         return out
@@ -714,13 +786,57 @@ class Store:
                         raise ValueError("连接仍被订阅使用")
             db.execute("DELETE FROM connections WHERE id=?", (cid,))
 
-    def enqueue(self, title, magnet, downloader_id, root):
+    @staticmethod
+    def media_folder(root, title, year=None, name="", tmdb_id=None):
+        """Mediary Scout-compatible library layout:
+        <root>/{Movies|TV|Anime}/<Title> (<Year>)[/Season NN]
+        (no {tmdb-id} suffix — Cue has no TMDB mapping). The legacy
+        default root /Cue影音 maps to /Mediary Scout.
+        """
+        norm_root = normalize_cloud_path(root, default="/")
+        if norm_root == "/Cue影音":
+            norm_root = "/Mediary Scout"
+        haystack = f"{name} {title}"
+        season = None
+        m = re.search(r"(?i)\bS(\d{1,2})E\d{1,3}\b", haystack) or re.search(
+            r"第\s*(\d{1,2})\s*季", haystack
+        )
+        if m:
+            season = int(m.group(1))
+        is_tv = season is not None or bool(
+            re.search(r"全\s*\d+\s*集|更新至\s*\d+\s*集|Season\s*\d+", haystack, re.I)
+        )
+        if re.search(r"动漫|番剧|アニメ", haystack):
+            category = "Anime"
+        elif is_tv:
+            category = "TV"
+        else:
+            category = "Movies"
+        clean = safe_folder(clean_folder_title(title))
+        yr = None
+        try:
+            yr = int(year) if year else None
+        except (TypeError, ValueError):
+            yr = None
+        if not yr:
+            ym = re.search(r"\((19|20)\d{2}\)|\b((?:19|20)\d{2})\b", haystack)
+            if ym:
+                yr = int(ym.group(0).strip("()"))
+        if yr and clean.endswith(f" {yr}"):
+            clean = clean[: -len(str(yr)) - 1].rstrip()
+        folder_name = f"{clean} ({yr})" if yr and f"({yr})" not in clean else clean
+        if tmdb_id:
+            folder_name += f" {{tmdb-{int(tmdb_id)}}}"
+        folder = f"{norm_root.rstrip('/')}/{category}/{folder_name}"
+        if category in ("TV", "Anime") and season:
+            folder += f"/Season {season:02d}"
+        return folder
+
+    def enqueue(self, title, magnet, downloader_id, root, year=None, name="", tmdb_id=None):
         canonical_magnet, h = normalize_magnet(magnet)
         if not isinstance(root, str) or not root.startswith("/") or ".." in root.split("/") or "\\" in root:
             raise ValueError("目标目录须为绝对云盘路径")
-        norm_root = normalize_cloud_path(root, default="/")
-        clean_name = clean_folder_title(title)
-        folder = norm_root.rstrip("/") + "/" + safe_folder(clean_name) + " [" + h[:8] + "]"
+        folder = self.media_folder(root, title, year=year, name=name, tmdb_id=tmdb_id)
         now = time.time()
         with self.write_db() as db:
             existing = db.execute(
@@ -739,6 +855,51 @@ class Store:
                     "INSERT INTO tasks(id,title,magnet,info_hash,downloader_id,folder,created,updated) "
                     "VALUES (?,?,?,?,?,?,?,?)",
                     (tid, title[:200], canonical_magnet, h, downloader_id, folder, now, now),
+                )
+            saved = db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+        return self._decode_task(saved)
+
+    def enqueue_share(self, title, share_url, password, downloader_id, root, year=None, name="", tmdb_id=None):
+        """Enqueue a GuangYaPan share-transfer task.
+
+        The share URL (with extract code folded into ?pwd=) rides in the
+        magnet column; info_hash is a stable sha1 of it for dedup/folder
+        naming, mirroring magnet tasks.
+        """
+        parsed = parse_guangya_share_url(share_url)
+        if parsed:
+            share_id, code = parsed
+            code = (password or code or "").strip()
+            canonical = f"https://www.guangyapan.com/s/{share_id}" + (f"?pwd={code}" if code else "")
+        else:
+            parsed = parse_quark_share_url(share_url)
+            if not parsed:
+                raise ValueError("不是有效的光鸭/夸克分享链接")
+            share_id, code = parsed
+            code = (password or code or "").strip()
+            canonical = f"https://pan.quark.cn/s/{share_id}" + (f"?pwd={code}" if code else "")
+        h = hashlib.sha1(canonical.encode()).hexdigest()
+        if not isinstance(root, str) or not root.startswith("/") or ".." in root.split("/") or "\\" in root:
+            raise ValueError("目标目录须为绝对云盘路径")
+        folder = self.media_folder(root, title, year=year, name=name, tmdb_id=tmdb_id)
+        now = time.time()
+        with self.write_db() as db:
+            existing = db.execute(
+                "SELECT id, status FROM tasks WHERE info_hash=? AND downloader_id=?", (h, downloader_id)
+            ).fetchone()
+            if existing:
+                tid, old_status = existing[0], existing[1]
+                if old_status in ("cancelled", "failed"):
+                    db.execute(
+                        "UPDATE tasks SET title=?,magnet=?,folder=?,status='queued',progress=0,message='已重新提交',updated=? WHERE id=?",
+                        (title[:200], canonical, folder, now, tid),
+                    )
+            else:
+                tid = uuid.uuid4().hex
+                db.execute(
+                    "INSERT INTO tasks(id,title,magnet,info_hash,downloader_id,folder,created,updated) "
+                    "VALUES (?,?,?,?,?,?,?,?)",
+                    (tid, title[:200], canonical, h, downloader_id, folder, now, now),
                 )
             saved = db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
         return self._decode_task(saved)
@@ -765,13 +926,13 @@ class Store:
                 (next_status, tid),
             )
 
-    def unbind_p115(self):
+    def unbind_guangya(self):
         now = time.time()
         with self.write_db() as db:
-            p115_ids = [
-                r[0] for r in db.execute("SELECT id FROM connections WHERE kind='p115'").fetchall()
+            guangya_ids = [
+                r[0] for r in db.execute("SELECT id FROM connections WHERE kind='guangya'").fetchall()
             ]
-            for cid in p115_ids:
+            for cid in guangya_ids:
                 active_tids = [
                     r[0]
                     for r in db.execute(
@@ -785,13 +946,13 @@ class Store:
                         (tid,),
                     )
                 db.execute(
-                    "UPDATE tasks SET status='cancelled',message='已解绑 115 连接',updated=? "
+                    "UPDATE tasks SET status='cancelled',message='已解绑光鸭云盘连接',updated=? "
                     "WHERE downloader_id=? AND status NOT IN ('completed','cancelled')",
                     (now, cid),
                 )
                 db.execute("DELETE FROM connections WHERE id=?", (cid,))
             fallback_row = db.execute(
-                "SELECT id FROM connections WHERE kind IN ('p115','cd2') AND enabled=1 ORDER BY rowid LIMIT 1"
+                "SELECT id FROM connections WHERE kind IN ('guangya','cd2') AND enabled=1 ORDER BY rowid LIMIT 1"
             ).fetchone()
             fallback_drive_id = fallback_row[0] if fallback_row else ""
             for (raw_sub,) in db.execute("SELECT data FROM subscriptions ORDER BY rowid").fetchall():
@@ -799,14 +960,14 @@ class Store:
                     sub = json.loads(raw_sub)
                 except ValueError:
                     continue
-                if sub.get("downloader_id") in p115_ids or (not fallback_drive_id and sub.get("auto_download")):
+                if sub.get("downloader_id") in guangya_ids or (not fallback_drive_id and sub.get("auto_download")):
                     if fallback_drive_id and sub.get("auto_download"):
                         sub["downloader_id"] = fallback_drive_id
                     else:
                         sub["auto_download"] = False
                         sub["downloader_id"] = ""
                     db.execute("UPDATE subscriptions SET data=? WHERE id=?", (json.dumps(sub), sub["id"]))
-        return p115_ids
+        return guangya_ids
 
     @staticmethod
     def _decode_task(row):

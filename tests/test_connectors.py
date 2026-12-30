@@ -82,7 +82,7 @@ def test_json_source_validates_magnets_and_auto_match_is_conservative():
     _, _, Json, choose = connectors()
     data = {
         "items": [
-            {"title": "Moon", "year": 2009, "resolution": 1080, "magnet": "magnet:?xt=urn:btih:" + "ab" * 20}
+            {"title": "Moon", "name": "Moon.2009.1080p.中字", "year": 2009, "resolution": 1080, "magnet": "magnet:?xt=urn:btih:" + "ab" * 20}
         ]
     }
     src = Json(
