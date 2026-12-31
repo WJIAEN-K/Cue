@@ -1,17 +1,14 @@
-"""TMDB lookup for the {tmdb-id} library-folder suffix.
-
-Strict matching only: same media type, year within one year, and the
-normalized title must match the result's title/original title. A wrong
-id is worse than none (players scrape by it), so anything ambiguous
-returns None and the folder simply has no suffix.
-"""
+"""Resolve movie IDs and TV series identities from the TMDB catalog."""
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import unicodedata
 
 from .connectors import _discover_system_http_proxy, _get_proxy_client, normalize, pooled_client
+from .media import SeriesIdentity, series_base_title
 
 TMDB_API_BASE = "https://api.themoviedb.org/3"
 
@@ -21,6 +18,36 @@ def _norm_title(text: str) -> str:
     text = re.sub(r"第\s*[一二三四五六七八九十\d]+\s*季", "", text)
     text = re.sub(r"\bseason\s*\d+\b", "", text)
     return normalize(text)
+
+
+def _title_queries(title):
+    # Split bilingual release titles at word boundaries. Keep mixed-script words and digits intact.
+    scripts = re.compile(
+        r"(?P<cjk>[\u3400-\u9fff\u3040-\u30ff])|(?P<hangul>[\uac00-\ud7a3])|(?P<latin>[a-zA-Z])"
+    )
+    parts = [""]
+    previous = None
+    for word in title.split():
+        match = scripts.search(word)
+        script = match.lastgroup if match else previous
+        if previous is not None and script != previous:
+            parts.append("")
+        parts[-1] = (parts[-1] + " " + word).strip()
+        previous = script
+    return list(dict.fromkeys([title, *(part for part in parts if len(part) >= 2)]))[:4]
+
+
+def _title_keys(row):
+    return {
+        _norm_title(part)
+        for field in ("name", "original_name")
+        for part in re.split(r"[/／|]", row.get(field) or "")
+    } - {""}
+
+
+def _air_year(value):
+    year = str(value or "")[:4]
+    return int(year) if year.isdigit() else None
 
 
 def pick_tmdb_id(results: list, title: str, year, media_type: str):
@@ -105,14 +132,89 @@ class TmdbLookup:
             results = self._search(media_type, params)
         return pick_tmdb_id(results, title, year, media_type)
 
-    def tv_detail(self, tmdb_id: int):
+    def series_identity(self, title, year, season=None, *, tmdb_id=None):
+        """Match a series or a documented season title, using the release date as evidence."""
+        release_year = int(year) if str(year).isdigit() else None
+        if release_year:
+            title = re.sub(rf"\s*\({release_year}\)\s*$", "", title)
+        title = series_base_title(title)
+        queries = _title_queries(title)
+        wanted = {_norm_title(q) for q in queries} - {""}
+        ids = {int(tmdb_id)} if tmdb_id else self._series_candidates(queries, wanted)
+        matches = []
+        for tid in ids:
+            detail = self.tv_detail(tid, aliases=True) or {}
+            seasons = [s for s in detail.get("seasons") or [] if s.get("season_number", 0) > 0]
+            first_season = next((s for s in seasons if s["season_number"] == 1), {})
+            first = _air_year(first_season.get("air_date")) or _air_year(detail.get("first_air_date"))
+            if not first or not detail.get("name"):
+                continue
+            if tmdb_id:
+                matches.append((1, SeriesIdentity(detail["name"], first, tid, season)))
+                continue
+            main = _title_keys(detail)
+            alternate = detail.get("alternative_titles", {}).get("results", [])
+            for entry in alternate:
+                if not re.search(r"(?i)\bseason\s*\d+\b", entry.get("type") or ""):
+                    main.add(_norm_title(entry.get("title", "")))
+            for row in seasons or [{"season_number": 1, "air_date": detail.get("first_air_date")}]:
+                number = row["season_number"]
+                if season and number != season:
+                    continue
+                aired = _air_year(row.get("air_date"))
+                names = _title_keys(row)
+                names.update(
+                    _norm_title(entry.get("title", ""))
+                    for entry in alternate
+                    if re.fullmatch(rf"(?i)season\s*0*{number}", (entry.get("type") or "").strip())
+                )
+                # A season-specific alias and release year are stronger evidence than a standalone search result.
+                year_matches = release_year is not None and aired == release_year
+                if number > 1 and (names - main) & wanted and year_matches:
+                    rank = 2
+                elif ((main | names) & wanted and year_matches) or (
+                    wanted & main and (not release_year or (season and first == release_year))
+                ):
+                    rank = 1
+                else:
+                    continue
+                matches.append((rank, SeriesIdentity(detail["name"], first, tid, number)))
+        if not matches:
+            return None
+        strongest = max(rank for rank, _ in matches)
+        identities = [identity for rank, identity in matches if rank == strongest]
+        if len({identity.tmdb_id for identity in identities}) != 1:
+            return None
+        return identities[0]._replace(season=identities[0].season if len(identities) == 1 else None)
+
+    def _series_candidates(self, queries, wanted):
+        ids = {}
+        for query in queries:
+            rows = self._search(
+                "tv",
+                {
+                    "api_key": self.api_key,
+                    "query": query,
+                    "language": "zh-CN",
+                    "include_adult": "false",
+                },
+            )
+            for index, row in enumerate(rows):
+                if row.get("id") and (index < 3 or _title_keys(row) & wanted):
+                    ids[row["id"]] = None
+        return ids
+
+    def tv_detail(self, tmdb_id: int, *, aliases=False):
         """Full tv detail (seasons + last_episode_to_air) or None."""
         if not self.api_key or not tmdb_id:
             return None
+        params = {"api_key": self.api_key, "language": "zh-CN"}
+        if aliases:
+            params["append_to_response"] = "alternative_titles"
         try:
             r = self.http.get(
                 f"{self.base_url}/tv/{int(tmdb_id)}",
-                params={"api_key": self.api_key, "language": "zh-CN"},
+                params=params,
                 timeout=10.0,
                 follow_redirects=True,
             )
@@ -133,3 +235,19 @@ class TmdbLookup:
             return r.json().get("results") or []
         except Exception:
             return []
+
+
+def resolve_series(store, title, year, season=None, *, tmdb_id=None):
+    """Share successful catalog matches between ingestion, organization and audits."""
+    key = f"tmdb:series:{title}:{year}:{season}:{tmdb_id}"
+    cached = store.get_setting(key, "")
+    if cached:
+        return SeriesIdentity(*json.loads(cached))
+    api_key = (os.environ.get("TMDB_API_KEY") or store.get_secret_setting("tmdb_api_key", "")).strip()
+    if not api_key or not title:
+        return None
+    identity = TmdbLookup(api_key).series_identity(title, year, season, tmdb_id=tmdb_id)
+    if identity:
+        store.set_setting(key, json.dumps(identity, ensure_ascii=False))
+        store.set_setting(f"tmdb:tv:{identity.title}:{identity.first_year}", identity.tmdb_id)
+    return identity

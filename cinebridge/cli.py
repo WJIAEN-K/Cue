@@ -25,6 +25,18 @@ def parser():
     for name in ("status", "tasks", "library", "watchlist"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--json", action="store_true")
+    organize = sub.add_parser("organize-series", help="预览已完成任务的分季目录和文件名，默认不改动网盘")
+    organize.add_argument("title", help="已完成任务的完整片名")
+    organize.add_argument("--apply", action="store_true", help="执行云盘移动及重命名，并核验文件")
+    organize.add_argument("--json", action="store_true")
+    audit = sub.add_parser("audit-library", help="只读核对已入库作品的实际文件名和目录层级")
+    audit.add_argument("title", help="已完成任务的片名")
+    audit.add_argument("--category", choices=["Movies", "TV", "Anime"])
+    audit.add_argument("--year", type=int)
+    audit.add_argument("--tmdb-id", type=int)
+    audit.add_argument("--season", type=int)
+    audit.add_argument("--episodes", type=int, help="当前季预期集数，须同时指定 --season")
+    audit.add_argument("--json", action="store_true")
     search = sub.add_parser("search", help="搜索用户自己的资源源")
     search.add_argument("query")
     search.add_argument("--json", action="store_true")
@@ -90,6 +102,26 @@ def main():
             reconf(encoding="utf-8", errors="replace")
     args = parser().parse_args()
     directory = Path(args.data)
+    if args.command == "organize-series":
+        from .core import Store, acquire_instance_lock, is_safe_user_error
+        from .series_layout import organize_completed
+
+        try:
+            if not (directory / "cinebridge.db").is_file():
+                raise ValueError("找不到本机 Cue 数据库")
+            with acquire_instance_lock(directory / "organize.lock"):
+                mapping = organize_completed(Store(directory), args.title, apply=args.apply)
+        except Exception as exc:
+            message = str(exc) if is_safe_user_error(exc) else "无法完成整理，请核对网盘状态和本地服务"
+            raise SystemExit(message) from None
+        if args.json:
+            print(json.dumps(mapping, ensure_ascii=False, indent=2))
+        else:
+            print("已核验" if args.apply else "仅预览", len(mapping), "个文件")
+            for old, new in mapping.items():
+                if old != new:
+                    print(f"{old} → {new}")
+        return
     if args.command in ("serve", "token"):
         from .core import Store, detect_lan_ip, is_container_env
 
@@ -161,6 +193,22 @@ def main():
             cmd = args.command
             if cmd in ("status", "tasks", "library", "watchlist"):
                 result = request("/overview" if cmd == "status" else "/" + cmd)
+            elif cmd == "audit-library":
+                from functools import partial
+
+                from .core import Store
+                from .library_audit import audit_library, format_audit
+                from .tmdb import resolve_series
+
+                resolve = partial(resolve_series, Store(directory)) if (directory / "cinebridge.db").is_file() else None
+                report = audit_library(
+                    request, args.title, category=args.category, year=args.year, tmdb_id=args.tmdb_id,
+                    season=args.season, episodes=args.episodes, resolve=resolve,
+                )
+                print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else format_audit(report))
+                if not report["ok"]:
+                    raise SystemExit(2)
+                return
             elif cmd in ("search", "export"):
                 from urllib.parse import quote
 

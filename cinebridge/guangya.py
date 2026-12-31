@@ -14,6 +14,7 @@ so the caller can persist them.
 
 from __future__ import annotations
 
+import json
 import posixpath
 import re
 import secrets
@@ -155,10 +156,30 @@ def _media_tags(name: str) -> list[str]:
     return tags
 
 
-def normalized_media_name(title: str, year, filename: str, season_hint: int = 0) -> str:
+def subtitle_suffix(filename):
     stem, ext = posixpath.splitext(filename)
-    ext = ext.lower()
-    clean_title = re.sub(r"\s+", " ", str(title or "").strip()) or "Untitled"
+    match = re.search(
+        r"(?i)(?:^|[._\s-])(zh|zho|chi|chs|cht|sc|tc|cn|en|eng|ja|jpn|简体|繁体|简中|繁中|中字|双语)(?:[._\s-]|$)",
+        stem,
+    )
+    return ("." + match.group(1) if match else "") + ext.lower()
+
+
+def _name_with_tags(base: str, filename: str, separator: str, resolution: int = 0) -> str:
+    ext = posixpath.splitext(filename)[1].lower()
+    tags = _media_tags(filename)
+    if resolution and (not tags or not tags[0].endswith("p")):
+        tags.insert(0, f"{resolution}p")
+    if tags:
+        base += separator + " ".join(tags)
+    return base + (subtitle_suffix(filename) if ext in SUBTITLE_EXTS else ext)
+
+
+def normalized_episode_name(filename: str, season: int, episode: int, *, resolution: int = 0) -> str:
+    return _name_with_tags(f"S{season:02d}E{episode:02d}", filename, " ", resolution)
+
+
+def normalized_media_name(title: str, year, filename: str, season_hint: int = 0) -> str:
     season = episode = 0
     m = re.search(r"(?i)\bS(\d{1,2})E(\d{1,4})\b", filename)
     if m:
@@ -169,23 +190,11 @@ def normalized_media_name(title: str, year, filename: str, season_hint: int = 0)
         )
         if m:
             season, episode = season_hint or 1, int(m.group(1))
-    tags = " ".join(_media_tags(filename))
     if episode:
-        base = f"{clean_title} S{season:02d}E{episode:02d} - 第 {episode} 集"
-    else:
-        base = f"{clean_title} ({year})" if year else clean_title
-    if tags:
-        base += f" - {tags}"
-    if ext in SUBTITLE_EXTS:
-        lang = ""
-        lm = re.search(
-            r"(?i)(?:^|[._\s-])(zh|zho|chi|chs|cht|sc|tc|cn|en|eng|ja|jpn|简体|繁体|简中|繁中|中字|双语)(?:[._\s-]|$)",
-            stem,
-        )
-        if lm:
-            lang = "." + lm.group(1)
-        return base + lang + ext
-    return base + ext
+        return normalized_episode_name(filename, season, episode)
+    clean_title = re.sub(r"\s+", " ", str(title or "").strip()) or "Untitled"
+    base = f"{clean_title} ({year})" if year else clean_title
+    return _name_with_tags(base, filename, " - ")
 
 
 def qr_start(client_id: str = "", device_id: str = "", http: httpx.Client | None = None) -> dict:
@@ -386,6 +395,8 @@ class GuangyaDirect:
             if any(k in low for k in ("token", "unauthorized", "login", "auth")) or "登录" in msg:
                 raise GuangyaAuthError("光鸭云盘登录态已过期，请重新扫码绑定")
             raise ValueError(f"光鸭云盘操作失败：{msg[:120]}")
+        if str(obj.get("code", 0)) not in ("0", "200"):
+            raise ValueError("光鸭云盘操作失败，请核对网盘状态")
         return obj
 
     def user_info(self) -> dict:
@@ -446,9 +457,13 @@ class GuangyaDirect:
             batch = data.get("list") or []
             rows.extend(batch)
             total = int(data.get("total") or 0)
+            if not batch and len(rows) < total:
+                raise ValueError("光鸭目录返回不完整，无法核验")
             if not batch or (total and len(rows) >= total) or (not total and len(batch) < 100):
                 break
             page += 1
+        else:
+            raise ValueError("光鸭目录超过读取上限，无法完整核验")
         return rows
 
     @staticmethod
@@ -520,7 +535,57 @@ class GuangyaDirect:
     def prepare(self, folder: str) -> str:
         return self._resolve_id(normalize_cloud_path(folder, default="/"), create=True)
 
-    def submit_share(self, share_url: str, folder: str, password: str = "") -> None:
+    def _share_children(self, token: str, parent_id: str):
+        cursor = None
+        seen = set()
+        count = 0
+        for _ in range(50):
+            body = {"pageSize": 100, "accessToken": token, "orderBy": 0, "sortType": 0, "parentId": parent_id}
+            if cursor is not None:
+                body["cursor"] = cursor
+            page = self._post_api("/userres/v1/get_share_page_files_list", body).get("data") or {}
+            batch = page.get("list") or []
+            count += len(batch)
+            yield from batch
+            nxt = int(page.get("cursor") or 0)
+            if not batch or nxt <= 0 or nxt == cursor or page.get("hasMore") is False:
+                if count < int(page.get("total") or 0):
+                    raise ShareUnavailable("光鸭分享目录返回不完整，无法筛选")
+                return
+            if nxt in seen:
+                raise ShareUnavailable("光鸭分享分页异常，无法完整筛选")
+            seen.add(nxt)
+            cursor = nxt
+        raise ShareUnavailable("光鸭分享目录过大，无法完整筛选")
+
+    def _share_media(self, token: str, roots):
+        pending = [("", "", roots, 0)]
+        seen = set()
+        files = {}
+        while pending:
+            parent, folder, entries, depth = pending.pop()
+            if depth > 6 or len(seen) >= 200 or parent in seen:
+                raise ShareUnavailable("光鸭分享目录层级异常，无法完整筛选")
+            seen.add(parent)
+            for entry in entries:
+                name = str(entry.get("fileName") or "")
+                fid = str(entry.get("fileId") or "")
+                if not fid or not name or "/" in name or name in (".", ".."):
+                    raise ShareUnavailable("光鸭分享文件信息不完整，无法筛选")
+                path = f"{folder}/{name}"
+                if self._is_dir(entry):
+                    pending.append((fid, path, self._share_children(token, fid), depth + 1))
+                elif posixpath.splitext(name)[1].lower() in MEDIA_EXTS | SUBTITLE_EXTS:
+                    size = int(entry.get("fileSize") or 0)
+                    if path in files or size <= 0:
+                        raise ShareUnavailable("光鸭分享含重名或空媒体文件，无法安全筛选")
+                    files[path] = (fid, size)
+        return files
+
+    def submit_share(
+        self, share_url: str, folder: str, password: str = "", *, series_destination=None, on_selection=None,
+        release_label="",
+    ) -> str | None:
         """Save a GuangYaPan share into ``folder``.
 
         Protocol (verified against the real drive by the Mediary Scout
@@ -546,56 +611,88 @@ class GuangyaDirect:
         access_token = str(data.get("accessToken") or obj.get("access_token") or "")
         if not access_token:
             raise ShareUnavailable("光鸭分享转存失败：未获取到分享令牌，分享可能已失效")
-        file_ids: list[str] = []
-        cursor: int | None = None
-        for _ in range(50):
-            body: dict = {
-                "pageSize": 100,
-                "accessToken": access_token,
-                "orderBy": 0,
-                "sortType": 0,
-                "parentId": "",
-            }
-            if cursor is not None:
-                body["cursor"] = cursor
-            page = self._post_api("/userres/v1/get_share_page_files_list", body)
-            pdata = page.get("data") or {}
-            batch = pdata.get("list") or []
-            for e in batch:
-                fid = str(e.get("fileId") or "")
-                if fid:
-                    file_ids.append(fid)
-            nxt = int(pdata.get("cursor") or 0)
-            if not batch or nxt <= 0 or nxt == cursor or pdata.get("hasMore") is False:
-                break
-            cursor = nxt
+        roots = list(self._share_children(access_token, ""))
+        if series_destination:
+            from .series_layout import select_share_episodes
+
+            try:
+                groups, selection = select_share_episodes(
+                    self._share_media(access_token, roots), series_destination, release_label=release_label,
+                )
+            except GuangyaAuthError:
+                raise
+            except ValueError as exc:
+                raise ShareUnavailable(str(exc)) from None
+            if on_selection:
+                on_selection(selection)
         else:
-            raise ValueError("光鸭分享目录过大，拒绝只转存一部分")
-        if not file_ids:
+            groups = {"": [str(entry["fileId"]) for entry in roots if entry.get("fileId")]}
+        if not any(groups.values()):
             raise ShareUnavailable("光鸭分享转存失败：分享目录为空或不可见")
-        obj = self._post_api(
-            "/userres/v1/restore_share",
-            {"accessToken": access_token, "fileIds": file_ids, "parentId": parent_id},
-        )
-        task_id = str((obj.get("data") or {}).get("taskId") or "")
-        if not task_id:
-            raise ValueError("光鸭分享转存失败：未返回任务 ID")
+        task_ids = []
+        for subfolder, file_ids in groups.items():
+            try:
+                target_id = self.prepare(posixpath.join(folder, subfolder)) if subfolder else parent_id
+                obj = self._post_api(
+                    "/userres/v1/restore_share",
+                    {"accessToken": access_token, "fileIds": file_ids, "parentId": target_id},
+                )
+                task_id = str((obj.get("data") or {}).get("taskId") or "")
+                if not task_id:
+                    raise ValueError("光鸭分享转存失败：未返回任务 ID")
+            except ValueError:
+                if task_ids:
+                    raise TimeoutError("光鸭部分转存结果待核对") from None
+                raise
+            task_ids.append(task_id)
+        task_id = task_ids[0] if len(task_ids) == 1 else json.dumps(task_ids)
         # Restore is usually seconds; poll briefly so failures surface now
         # instead of as a stuck task. Completion is also verified later by
         # media_files() in status().
         for _ in range(30):
-            st_obj = self._post_api("/userres/v1/get_task_status", {"taskId": task_id})
-            st = int((st_obj.get("data") or {}).get("status") or 0)
+            st = self.restore_status(task_id)
             if st == 2:
                 return
             if st not in (0, 1):
                 raise ValueError("光鸭分享转存失败：转存任务异常")
             transfer_checkpoint(2)
+        # Continue polling across worker ticks. Seeing one episode is not proof of completion.
+        return task_id
+
+    def restore_status(self, task_id):
+        if task_id.startswith("["):
+            states = [self.restore_status(value) for value in json.loads(task_id)]
+            return next((state for state in states if state not in (0, 1, 2)), 2 if all(s == 2 for s in states) else 1)
+        result = self._post_api("/userres/v1/get_task_status", {"taskId": task_id})
+        return int((result.get("data") or {}).get("status") or 0)
 
     def status(self, folder: str) -> dict:
         if folder and self.media_files(folder):
             return {"status": "finished", "progress": 100.0}
         return {"status": "unknown", "progress": 0.0}
+
+    def rename_file(self, fid: str, name: str):
+        self._post_api("/nd.bizuserres.s/v1/file/rename", {"fileId": fid, "newName": name})
+
+    def move_files(self, fids: list[str], parent_id: str):
+        for start in range(0, len(fids), 50):
+            obj = self._post_api(
+                "/nd.bizuserres.s/v1/file/move_file",
+                {"fileIds": fids[start:start + 50], "parentId": parent_id},
+            )
+            task_id = (obj.get("data") or {}).get("taskId")
+            if not task_id:
+                continue
+            for _ in range(30):
+                status = self._post_api("/nd.bizuserres.s/v1/get_task_status", {"taskId": task_id})
+                code = int((status.get("data") or {}).get("status") or 0)
+                if code == 2:
+                    break
+                if code != 0 and code != 1:
+                    raise ValueError("光鸭移动文件失败")
+                transfer_checkpoint(0.5)
+            else:
+                raise ValueError("光鸭移动结果待核对")
 
     def rename_media(self, folder: str, title: str, year=None) -> list[str]:
         season_hint = 0
@@ -638,10 +735,7 @@ class GuangyaDirect:
                 candidate = f"{stem} ({n}){ext}"
                 n += 1
             try:
-                self._post_api(
-                    "/nd.bizuserres.s/v1/file/rename",
-                    {"fileId": fid, "newName": candidate},
-                )
+                self.rename_file(fid, candidate)
             except Exception:
                 renamed.append(f"{prefix}/{name}")
                 continue

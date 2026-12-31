@@ -185,20 +185,20 @@ def test_media_folder_mediary_layout():
         "/Mediary Scout/Movies/沙丘2 (2024)"
     assert Store.media_folder("/Mediary Scout", "第二个信号", 2026,
                               "第二个信号 (2026) [1080P] [内封简繁] [全8集]") == \
-        "/Mediary Scout/TV/第二个信号 (2026)"
+        "/Mediary Scout/TV/第二个信号(2026)"
     assert Store.media_folder("/Mediary Scout", "信号", 2026, "信号 S02E01") == \
-        "/Mediary Scout/TV/信号 (2026)/Season 02"
+        "/Mediary Scout/TV/信号(2026)/Season 02"
 
 
 def test_normalized_media_name_and_rename_flow():
     from cinebridge.guangya import normalized_media_name as n
 
     assert n("明日乐园", 2026, "Us.in.Wonderland.S01E07.2160p.WEB-DL.HDR.H265.DDP5.1.mkv") == \
-        "明日乐园 S01E07 - 第 7 集 - 2160p WEB-DL HDR H265 DDP 5.1.mkv"
+        "S01E07 2160p WEB-DL HDR H265 DDP 5.1.mkv"
     assert n("奥德赛", 2026, "The.Odyssey.2026.2160p.BluRay.REMUX.HDR10.H265.DTS-HD.MA.5.1.mkv") == \
         "奥德赛 (2026) - 2160p BluRay REMUX HDR10 H265 DTS-HD MA 5.1.mkv"
     assert n("第二个信号", 2026, "第二个信号.E03.1080p.WEB-DL.H264.AAC.mkv", 1) == \
-        "第二个信号 S01E03 - 第 3 集 - 1080p WEB-DL H264 AAC.mkv"
+        "S01E03 1080p WEB-DL H264 AAC.mkv"
 
     renames = []
 
@@ -226,9 +226,9 @@ def test_normalized_media_name_and_rename_flow():
     http = httpx.Client(transport=httpx.MockTransport(handler))
     adapter = GuangyaDirect({"access_token": "tok"}, http=http)
     out = adapter.rename_media("/Mediary Scout/TV/第二个信号 (2026)", "第二个信号")
-    assert renames[0] == {"fileId": "f1", "newName": "第二个信号 S01E01 - 第 1 集 - 1080p WEB-DL H264.mkv"}
+    assert renames[0] == {"fileId": "f1", "newName": "S01E01 1080p WEB-DL H264.mkv"}
     assert renames[1]["newName"].endswith(".中字.ass")
-    assert out[0].endswith("第二个信号 S01E01 - 第 1 集 - 1080p WEB-DL H264.mkv")
+    assert out[0].endswith("S01E01 1080p WEB-DL H264.mkv")
 
 
 def test_tmdb_strict_matching_and_folder_suffix(tmp_path):
@@ -252,4 +252,4 @@ def test_tmdb_strict_matching_and_folder_suffix(tmp_path):
     assert TmdbLookup("", http=http).lookup("第二个信号", 2026, "tv") is None
 
     assert Store.media_folder("/Mediary Scout", "第二个信号", 2026, "全8集", tmdb_id=222) == \
-        "/Mediary Scout/TV/第二个信号 (2026) {tmdb-222}"
+        "/Mediary Scout/TV/第二个信号(2026)"

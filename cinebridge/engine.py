@@ -2,6 +2,7 @@ import contextlib
 import inspect
 import json
 import os
+import posixpath
 import re
 import threading
 import time
@@ -16,12 +17,27 @@ from .connectors import (
     GatewaySource,
     JsonSource,
     PanSouSource,
+    parse_release,
     rank_candidates,
     safe_poster_url,
 )
-from .core import TRANSFER_CANCEL, is_safe_user_error, parse_guangya_share_url, transfer_checkpoint
+from .core import (
+    TRANSFER_CANCEL,
+    acquire_instance_lock,
+    is_safe_user_error,
+    parse_guangya_share_url,
+    transfer_checkpoint,
+)
 from .guangya import GuangyaAuthError, GuangyaDirect, ShareUnavailable
-from .media import MediaRoute, media_route
+from .media import (
+    MediaRoute,
+    extract_seasons,
+    has_attached_seasons,
+    media_route,
+    primary_season,
+    series_base_title,
+)
+from .series_layout import organize_series, split_show_path
 
 DRIVE_KINDS = ("guangya", "cd2")
 SOURCE_KINDS = ("gateway", "json", "pansou")
@@ -171,21 +187,33 @@ class Engine:
         results.extend(remote_items)
         return {"items": results, "errors": errors}
 
-    def _library_metadata(self, title, year, name=""):
+    def _destination_metadata(self, title, year, name=""):
+        from .tmdb import resolve_series
+
         route = media_route(title, name)
         api_key = (os.environ.get("TMDB_API_KEY") or self.store.get_secret_setting("tmdb_api_key", "")).strip()
         if not api_key or not title:
-            return route, None
-        if route.category == "TV" or route.season is not None:
-            return route, self._lookup_tmdb(api_key, title, year, "tv")
-        # Unmarked titles may be shows. Keep movie precedence for names shared by both types.
-        movie_id = self._lookup_tmdb(api_key, title, year, "movie")
-        if movie_id:
-            return route, movie_id
-        tv_id = self._lookup_tmdb(api_key, title, year, "tv")
-        if tv_id and route.category == "Movies":
-            route = MediaRoute("TV")
-        return route, tv_id
+            return title, year, route, None
+        if route.category == "Anime":
+            if route.season:
+                return title, year, route, self._lookup_tmdb(api_key, series_base_title(title), year, "tv")
+            movie_id = self._lookup_tmdb(api_key, title, year, "movie")
+            return title, year, route, movie_id or self._lookup_tmdb(api_key, title, year, "tv")
+        if route.category == "Movies":
+            movie_id = self._lookup_tmdb(api_key, title, year, "movie")
+            if movie_id or "电影" in name:
+                return title, year, route, movie_id
+        identity = resolve_series(self.store, title, year or parse_release(name)["year"], primary_season(title, name))
+        if identity:
+            release = f"{title} {name}"
+            mixed = len(extract_seasons(release)) > 1 or has_attached_seasons(release)
+            route = MediaRoute("TV", None if mixed else identity.season or route.season)
+            return identity.title, identity.first_year, route, identity.tmdb_id
+        return title, year, route, None
+
+    def _library_metadata(self, title, year, name=""):
+        _, _, route, tmdb_id = self._destination_metadata(title, year, name)
+        return route, tmdb_id
 
     def tmdb_id_for(self, title, year, name=""):
         return self._library_metadata(title, year, name)[1]
@@ -284,6 +312,8 @@ class Engine:
         for show in shows:
             if self.stop_event.is_set():
                 break
+            if not show["present"]:
+                continue
             tmdb_id = show["tmdb_id"] or self._lookup_tmdb(api_key, show["title"], show["year"], "tv")
             if not tmdb_id:
                 continue
@@ -335,19 +365,28 @@ class Engine:
         c = self.store.connection(downloader_id, private=True)
         if not item or item.get("format") != "share" or not c or c["kind"] != "guangya" or not c["enabled"]:
             raise ValueError("请选择有效的分享链接和已启用的光鸭云盘连接")
-        route, tmdb_id = self._library_metadata(item["title"], item.get("year"), item.get("name", ""))
-
+        name = item.get("name", "")
+        title, year, route, tmdb_id = self._destination_metadata(item["title"], item.get("year"), name)
+        # An unnumbered single run may only have EP01 or 第 1 集 in its filenames.
+        # Never supply an implicit season for a mixed release such as 附第1季.
+        if route.category == "TV" and not route.season and not extract_seasons(f"{item['title']} {name}"):
+            if re.search(r"全\s*\d+\s*集", name) and "多季" not in name:
+                route = MediaRoute("TV", 1)
         return self.store.enqueue_share(
             item["title"],
             item["share_url"],
             item.get("share_password", ""),
             c["id"],
             c["config"].get("root", "/Mediary Scout"),
-            year=item.get("year"),
-            name=item.get("name", ""),
+            year=year,
+            name=name,
+            library_title=title,
             tmdb_id=tmdb_id,
             route=route,
-            alternatives=[entry["share_url"] for entry in alternatives if parse_guangya_share_url(entry.get("share_url"))],
+            alternatives=[
+                (entry["share_url"], entry.get("name", "")) for entry in alternatives
+                if parse_guangya_share_url(entry.get("share_url"))
+            ],
         )
 
     def cancel_task(self, tid):
@@ -384,21 +423,32 @@ class Engine:
     def _submit_sources(self, task, remote):
         """Try the next share only if the previous one failed before submission."""
         tid = task["id"]
-        urls = self.store.task_sources(task)
+        sources = self.store.task_sources(task)
         reason = "没有可用的光鸭分享链接"
-        for index, url in enumerate(urls, 1):
+        for index, (url, release_label) in enumerate(sources, 1):
             transfer_checkpoint()
             if not self.store.select_task_source(tid, url):
                 continue
-            prefix = f"片源 {index}/{len(urls)} · " if len(urls) > 1 else ""
-            if not self._update_active_task(tid, message=prefix + "正在转存到光鸭"):
+            prefix = f"片源 {index}/{len(sources)} · " if len(sources) > 1 else ""
+            message = "正在检查光鸭分享内的剧集版本" if task.get("incoming") else "正在转存到光鸭"
+            if not self._update_active_task(tid, message=prefix + message):
                 raise CancelledError()
             try:
-                remote.submit_share(url, task["folder"])
+                if task.get("incoming") and isinstance(remote, GuangyaDirect):
+                    def record_selection(selection):
+                        if not self._update_active_task(tid, selection=selection):
+                            raise CancelledError()
+
+                    pending_id = remote.submit_share(
+                        url, task["folder"], series_destination=task["library_folder"], on_selection=record_selection,
+                        release_label=release_label,
+                    )
+                else:
+                    pending_id = remote.submit_share(url, task["folder"])
             except ShareUnavailable as exc:
                 reason = str(exc)
                 continue
-            return
+            return pending_id
         raise ValueError(reason)
 
     def tick(self):
@@ -429,11 +479,21 @@ class Engine:
             if not connection or not connection["enabled"]:
                 raise ValueError("下载连接不可用或已停用")
             remote = self.downloader_factory(connection)
+            if re.search(r"/TV/[^/]+(?:/Season [0-9]{2})?$", task["folder"]) and hasattr(remote, "move_files"):
+                # A previous season must not make a new transfer appear complete.
+                show, _ = split_show_path(task["folder"])
+                root = posixpath.dirname(posixpath.dirname(show))
+                incoming = posixpath.join(root, ".cue-incoming", uuid.uuid4().hex)
+                if not self._update_active_task(tid, incoming=incoming):
+                    raise CancelledError()
+                task = dict(task, folder=incoming, incoming=incoming, library_folder=task["folder"])
             remote.prepare(task["folder"])
             transfer_checkpoint()
             prepared = True
-            self._submit_sources(task, remote)
-            self._update_active_task(tid, status="submitted", message="已提交光鸭转存，等待验证媒体文件")
+            pending_id = self._submit_sources(task, remote)
+            self._update_active_task(
+                tid, status="submitted", restore_id=pending_id or "", message="已提交光鸭转存，等待验证媒体文件"
+            )
         except CancelledError:
             raise
         except Exception as exc:
@@ -447,11 +507,33 @@ class Engine:
             else:
                 self._update_active_task(
                     tid, status="needs_review",
-                    message="提交超时结果待核对，将自动核查远端；不会自动重复提交",
+                    message=("转存结果未确认，请核对光鸭暂存目录，未自动整理" if task.get("incoming")
+                             else "提交超时结果待核对，将自动核查远端；不会自动重复提交"),
                 )
         finally:
             if remote and hasattr(remote, "close"):
                 remote.close()
+
+    def _finish_series(self, remote, task):
+        tid = task["id"]
+        try:
+            with acquire_instance_lock(self.store.directory / "organize.lock"):
+                mapping = organize_series(
+                    remote, task["incoming"], task["folder"], apply=True, selection=self.store.task_selection(tid),
+                )
+        except CancelledError:
+            raise
+        except Exception as exc:
+            message = str(exc) if is_safe_user_error(exc) else "网盘响应异常，请核对文件位置"
+            self._update_active_task(tid, status="needs_review", message=f"分季整理未完成：{message}")
+            return
+        folders = {posixpath.dirname(path) for path in mapping.values()}
+        folder = next(iter(folders)) if len(folders) == 1 else split_show_path(task["folder"])[0]
+        if self._update_active_task(
+            tid, status="completed", folder=folder, files=list(mapping.values()), incoming="", selection={},
+            progress=100, message="分季整理完成，文件名和目录已验证",
+        ):
+            self.store.event("分季整理完成，文件名和目录已验证")
 
     def _tick(self):
         while not self.stop_event.is_set():
@@ -478,11 +560,25 @@ class Engine:
                             remotes_cache[did] = (remote, connection)
                         else:
                             remote, connection = remote_entry
-                        status = remote.status(task["folder"])
+                        incoming = task.get("incoming")
+                        if incoming and task["status"] == "needs_review":
+                            continue
+                        if task["restore_pending"]:
+                            state = remote.restore_status(self.store.restore_id(task["id"]))
+                            if state != 2:
+                                if state not in (0, 1):
+                                    self._update_active_task(task["id"], status="failed", message="光鸭转存任务异常")
+                                continue
+                            if not self._update_active_task(task["id"], restore_id=""):
+                                continue
+                        status = remote.status(incoming or task["folder"])
                         if status["status"] == "finished" or task["status"] == "downloaded":
                             if not self._update_active_task(
                                 task["id"], status="downloaded", progress=100, message="转存完成，正在验证媒体文件"
                             ):
+                                continue
+                            if incoming:
+                                self._finish_series(remote, task)
                                 continue
                             files = remote.media_files(task["folder"])
                             transfer_checkpoint()

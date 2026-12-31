@@ -20,7 +20,7 @@ from .core import (
     parse_guangya_share_url,
     share_fields,
 )
-from .media import extract_seasons, parse_cn_or_int
+from .media import extract_seasons, media_route, parse_cn_or_int
 
 
 class DoubanRateLimitError(ValueError):
@@ -812,14 +812,18 @@ def _extract_size_bytes(r: dict) -> int:
     return int(val * (1024**2))
 
 
+_UHD_MARKER = re.compile(r"(?i)(?<![A-Za-z0-9])(?:2160p|4k|uhd)(?![A-Za-z0-9])")
+_FHD_MARKER = re.compile(r"(?i)(?<![A-Za-z0-9])1080[pi](?![A-Za-z0-9])")
+
+
 def _extract_resolution(r: dict) -> int:
     res = int(r.get("resolution") or 0)
     if res > 0:
         return res
     name = str(r.get("name") or "")
-    if re.search(r"(?i)(?:(?<![A-Za-z0-9])|(?<=[\u4e00-\u9fff]))(?:2160p|4k|uhd)(?![A-Za-z0-9])", name):
+    if _UHD_MARKER.search(name):
         return 2160
-    if re.search(r"(?i)(?:(?<![A-Za-z0-9])|(?<=[\u4e00-\u9fff]))1080[pi](?![A-Za-z0-9])", name):
+    if _FHD_MARKER.search(name):
         return 1080
     if re.search(r"(?i)(?:(?<![A-Za-z0-9])|(?<=[\u4e00-\u9fff]))720p(?![A-Za-z0-9])", name):
         return 720
@@ -979,9 +983,14 @@ def _candidate_matches(title: str, year: int | None, r: dict) -> bool:
 _CN_SUB_RE = re.compile(
     r"中字|中文字幕|简繁|简体|繁体|双语|内封|内嵌|简英|简日|中英|国英|国粤|国语|特效字幕|中文"
 )
-_DV_RE = re.compile(r"(?i)杜比视界|dolby\s*vision|\bdovi\b|\bdv\b")
+_DV_RE = re.compile(r"(?i)杜比[视視]界|dolby\s*vision|\bdovi\b|\bdv\b")
 _HDR_RE = re.compile(r"(?i)\bhdr(?:10\+?)?\b|hdr10")
 _10BIT_RE = re.compile(r"(?i)10\s*-?\s*bit|main\s*10")
+
+
+def is_dolby_vision(label: str) -> bool:
+    label = re.sub(r"[_.-]", " ", unicodedata.normalize("NFKC", label))
+    return bool(_DV_RE.search(label) or re.search(r"(?i)\b(?:dvhe|dvh1)\b", label))
 
 
 def choose_candidate(title, year, candidates, allow_single_episode: bool = True):
@@ -1004,9 +1013,9 @@ def rank_candidates(title, year, candidates, allow_single_episode: bool = True):
             continue
         if not allow_single_episode and _is_single_episode(name):
             continue
-        if _DV_RE.search(name):
-            continue
-        if not _CN_SUB_RE.search(name):
+        mixed_tv = _UHD_MARKER.search(name) and _FHD_MARKER.search(name) and media_route(title, name).category == "TV"
+        # Mixed TV packages get a second eligibility check against their actual files before restore.
+        if not mixed_tv and (is_dolby_vision(name) or not _CN_SUB_RE.search(name)):
             continue
         eligible.append(r)
 

@@ -15,9 +15,9 @@ _FOLDER_RE = re.compile(
     r"^(?P<title>.+?)(?:\s*\((?P<year>(?:19|20)\d{2})\))?(?:\s*\{tmdb-(?P<tmdb>\d+)\})?\s*$"
 )
 _EP_PATTERNS = (
-    re.compile(r"[Ss](\d{1,2})[Ee](\d{1,3})"),
-    re.compile(r"第\s*(\d{1,3})\s*[集话話]"),
-    re.compile(r"\bEP?\s*(\d{1,3})\b", re.I),
+    re.compile(r"[Ss](\d{1,2})[Ee](\d{1,4})(?!\d)"),
+    re.compile(r"第\s*(\d{1,4})\s*[集话話]"),
+    re.compile(r"(?<![a-z0-9])EP?\s*(\d{1,4})(?![a-z0-9])", re.I),
 )
 _MEDIA_EXTS = (".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".iso", ".wmv", ".flv", ".webm", ".rmvb")
 

@@ -21,7 +21,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from .media import MediaRoute, media_route
+from .media import MediaRoute, media_route, release_year
 
 # Scoped to one submission or verification pass. Download workers inherit the same signal.
 TRANSFER_CANCEL: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
@@ -454,6 +454,12 @@ class Store:
                 if "last_search" not in columns:
                     db.execute("ALTER TABLE watchlist ADD COLUMN last_search REAL NOT NULL DEFAULT 0")
                 task_columns = {r[1] for r in db.execute("PRAGMA table_info(tasks)")}
+                if "selection" not in task_columns:
+                    db.execute("ALTER TABLE tasks ADD COLUMN selection TEXT NOT NULL DEFAULT ''")
+                if "restore_id" not in task_columns:
+                    db.execute("ALTER TABLE tasks ADD COLUMN restore_id TEXT NOT NULL DEFAULT ''")
+                if "incoming" not in task_columns:
+                    db.execute("ALTER TABLE tasks ADD COLUMN incoming TEXT NOT NULL DEFAULT ''")
                 if "source_options" not in task_columns:
                     db.execute("ALTER TABLE tasks ADD COLUMN source_options TEXT NOT NULL DEFAULT ''")
                 if "magnet" in task_columns:
@@ -753,7 +759,6 @@ class Store:
         norm_root = normalize_cloud_path(root, default="/")
         if norm_root == "/Cue影音":
             norm_root = "/Mediary Scout"
-        haystack = f"{name} {title}"
         category, season = route or media_route(title, name)
         clean = safe_folder(clean_folder_title(title))
         yr = None
@@ -762,13 +767,16 @@ class Store:
         except (TypeError, ValueError):
             yr = None
         if not yr:
-            ym = re.search(r"\((19|20)\d{2}\)|\b((?:19|20)\d{2})\b", haystack)
-            if ym:
-                yr = int(ym.group(0).strip("()"))
+            yr = release_year(title, name)
         if yr and clean.endswith(f" {yr}"):
             clean = clean[: -len(str(yr)) - 1].rstrip()
-        folder_name = f"{clean} ({yr})" if yr and f"({yr})" not in clean else clean
-        if tmdb_id:
+        if category == "TV" and yr:
+            # clean_folder_title strips trailing punctuation, including a closing parenthesis.
+            clean = re.sub(rf"\s*\({yr}\)?$", "", clean).rstrip() or clean
+            folder_name = f"{clean}({yr})"
+        else:
+            folder_name = f"{clean} ({yr})" if yr and f"({yr})" not in clean else clean
+        if tmdb_id and category != "TV":
             folder_name += f" {{tmdb-{int(tmdb_id)}}}"
         folder = f"{norm_root.rstrip('/')}/{category}/{folder_name}"
         if category in ("TV", "Anime") and season:
@@ -777,16 +785,19 @@ class Store:
 
     def enqueue_share(
         self, title, share_url, password, downloader_id, root, year=None, name="", tmdb_id=None, alternatives=(),
-        *, route: MediaRoute | None = None,
+        *, route: MediaRoute | None = None, library_title=None,
     ):
         fields = share_fields(share_url, password)
         canonical, h = fields["share_url"], fields["share_key"]
-        urls = list(dict.fromkeys([canonical, *(share_fields(url)["share_url"] for url in alternatives)]))
+        sources = {canonical: name}
+        for alternative in alternatives:
+            url, label = (alternative, "") if isinstance(alternative, str) else alternative
+            sources.setdefault(share_fields(url)["share_url"], label)
         # Keep an encrypted snapshot beyond the search-cache lifetime, never in public task responses.
-        options = self.cipher.encrypt(json.dumps(urls).encode()).decode() if len(urls) > 1 else ""
+        options = self.cipher.encrypt(json.dumps(sources).encode()).decode() if len(sources) > 1 or name else ""
         if not isinstance(root, str) or not root.startswith("/") or ".." in root.split("/") or "\\" in root:
             raise ValueError("目标目录须为绝对云盘路径")
-        folder = self.media_folder(root, title, year=year, name=name, tmdb_id=tmdb_id, route=route)
+        folder = self.media_folder(root, library_title or title, year=year, name=name, tmdb_id=tmdb_id, route=route)
         now = time.time()
         with self.write_db() as db:
             existing = db.execute(
@@ -807,7 +818,7 @@ class Store:
                     (tid, title[:200], canonical, h, downloader_id, folder, now, now),
                 )
             if not existing or old_status in ("cancelled", "failed"):
-                db.execute("UPDATE tasks SET source_options=? WHERE id=?", (options, tid))
+                db.execute("UPDATE tasks SET source_options=?,incoming='',restore_id='',selection='' WHERE id=?", (options, tid))
             saved = db.execute("SELECT * FROM tasks WHERE status!='archived' AND id=?", (tid,)).fetchone()
         return self._decode_task(saved)
 
@@ -815,9 +826,10 @@ class Store:
         with self.db() as db:
             row = db.execute("SELECT source_options FROM tasks WHERE id=?", (task["id"],)).fetchone()
         if not row or not row[0]:
-            return [task["share_url"]]
-        urls = json.loads(self.cipher.decrypt(row[0].encode()))
-        return [url for url in urls if isinstance(url, str) and parse_guangya_share_url(url)]
+            return [(task["share_url"], "")]
+        sources = json.loads(self.cipher.decrypt(row[0].encode()))
+        entries = sources.items() if isinstance(sources, dict) else ((url, "") for url in sources)
+        return [(url, label or "") for url, label in entries if isinstance(url, str) and parse_guangya_share_url(url)]
 
     def select_task_source(self, tid, url):
         """Keep the task ID and watchlist link stable. Never claim another task's share."""
@@ -904,6 +916,8 @@ class Store:
     def _decode_task(row):
         out = dict(row)
         out.pop("source_options", None)
+        out.pop("selection", None)
+        out["restore_pending"] = bool(out.pop("restore_id", ""))
         try:
             files = json.loads(out["files"])
             out["files"] = files if isinstance(files, list) else []
@@ -921,10 +935,26 @@ class Store:
             rows = db.execute("SELECT * FROM tasks WHERE status!='archived' ORDER BY created DESC").fetchall()
         return [self._decode_task(row) for row in rows]
 
+    def restore_id(self, tid):
+        with self.db() as db:
+            row = db.execute("SELECT restore_id FROM tasks WHERE id=?", (tid,)).fetchone()
+        return self.cipher.decrypt(row[0].encode()).decode()
+
+    def task_selection(self, tid):
+        with self.db() as db:
+            row = db.execute("SELECT selection FROM tasks WHERE id=?", (tid,)).fetchone()
+        return json.loads(row[0]) if row and row[0] else None
+
     def update_task(self, tid, **fields):
-        allowed = {"status", "progress", "message", "files"}
+        allowed = {"status", "progress", "message", "files", "incoming", "folder", "restore_id", "selection"}
         if not fields or not fields.keys() <= allowed:
             raise ValueError("非法任务更新")
+        if fields.get("status") == "queued":
+            fields.update(incoming="", restore_id="", selection={})
+        if "selection" in fields:
+            fields["selection"] = json.dumps(fields["selection"]) if fields["selection"] else ""
+        if fields.get("restore_id"):
+            fields["restore_id"] = self.cipher.encrypt(fields["restore_id"].encode()).decode()
         if "files" in fields:
             fields["files"] = json.dumps(fields["files"])
         fields["updated"] = time.time()
@@ -945,6 +975,10 @@ class Store:
 
     def recover(self):
         with self.write_db() as db:
+            db.execute(
+                "UPDATE tasks SET status='needs_review',message='服务重启，请核对光鸭暂存目录和分季目录' "
+                "WHERE incoming!='' AND status IN ('submitting', 'downloaded')"
+            )
             db.execute(
                 "UPDATE tasks SET status='needs_review',message='服务重启，正在核对远端提交结果' WHERE status='submitting'"
             )

@@ -87,13 +87,50 @@ _EPISODES = re.compile(
 )
 
 
+def release_year(title, name=""):
+    match = re.search(r"\(((?:19|20)\d{2})\)|\b((?:19|20)\d{2})\b", f"{name} {title}")
+    return int(match[1] or match[2]) if match else None
+
+
 def media_route(title: str, name: str = "") -> MediaRoute:
     text = unicodedata.normalize("NFKC", f"{name} {title}")
     seasons = extract_seasons(text)
     # A multi-season pack belongs at the show root, never inside its first season.
-    season = next(iter(seasons)) if len(seasons) == 1 else None
+    season = next(iter(seasons)) if len(seasons) == 1 and not has_attached_seasons(text) else None
     if re.search(r"动漫|番剧|アニメ", text):
         return MediaRoute("Anime", season)
     if seasons or _EPISODES.search(text):
         return MediaRoute("TV", season)
     return MediaRoute("Movies")
+
+
+class SeriesIdentity(NamedTuple):
+    title: str
+    first_year: int
+    tmdb_id: int
+    season: int | None
+
+
+def series_base_title(title: str) -> str:
+    text = unicodedata.normalize("NFKC", title).strip()
+    return (
+        re.sub(
+            r"(?i)[ ._-]*(?:第[一二两三四五六七八九十0-9]+季|Season *[0-9]{1,2}|(?<![a-z0-9])S[0-9]{1,2}(?:E[0-9]+)?全?)$",
+            "",
+            text,
+        ).strip()
+        or text
+    )
+
+
+_ATTACHED_SEASON = re.compile(r"(?:附赠?|含|赠送)\s*(?:第\s*[一二两三四五六七八九十0-9]+\s*季|S[0-9]{1,2})", re.I)
+
+
+def has_attached_seasons(text):
+    return bool(_ATTACHED_SEASON.search(unicodedata.normalize("NFKC", text)))
+
+
+def primary_season(title, name):
+    release = unicodedata.normalize("NFKC", f"{title} {name}")
+    seasons = extract_seasons(_ATTACHED_SEASON.sub(" ", release))
+    return next(iter(seasons)) if len(seasons) == 1 else None
