@@ -160,7 +160,7 @@ def test_reverse_proxy_origin_allowed_and_cross_site_blocked(tmp_path):
 
     # Reverse proxy forwards Host: 127.0.0.1:8766 with X-Forwarded-Host: cue.my-fnos.cn:8443
     r_ok = client.post(
-        "/api/import", json={"title": "Film", "share_url": "https://pan.quark.cn/s/abc"},
+        "/api/import", json={"title": "Film", "share_url": "https://www.guangyapan.com/s/abc"},
         headers={
             "Host": "127.0.0.1:8766",
             "Origin": "https://cue.my-fnos.cn:8443",
@@ -172,7 +172,7 @@ def test_reverse_proxy_origin_allowed_and_cross_site_blocked(tmp_path):
 
     # Evil cross-site origin must still be rejected with 403
     r_evil = client.post(
-        "/api/import", json={"title": "Film", "share_url": "https://pan.quark.cn/s/abc"},
+        "/api/import", json={"title": "Film", "share_url": "https://www.guangyapan.com/s/abc"},
         headers={
             "Host": "127.0.0.1:8766",
             "Origin": "https://evil.example.com",
@@ -182,7 +182,7 @@ def test_reverse_proxy_origin_allowed_and_cross_site_blocked(tmp_path):
     assert r_evil.status_code == 403
 
     r_sec = client.post(
-        "/api/import", json={"title": "Film", "share_url": "https://pan.quark.cn/s/abc"},
+        "/api/import", json={"title": "Film", "share_url": "https://www.guangyapan.com/s/abc"},
         headers={
             "Host": "cue.my-fnos.cn",
             "Origin": "https://cue.my-fnos.cn",
@@ -221,7 +221,7 @@ def test_deleting_or_cancelling_task_releases_watchlist(tmp_path):
     wl = store.watchlist()[0]
 
     store.save_subscription({**sub, "auto_download": True, "downloader_id": drive["id"]})
-    store.cache_resource({"title": "星际穿越", "name": "星际穿越.2014.中字", "share_url": "https://pan.quark.cn/s/abc"}, "import")
+    store.cache_resource({"title": "星际穿越", "name": "星际穿越.2014.中字", "share_url": "https://www.guangyapan.com/s/abc"}, "import")
     engine.search_waiting()
     wl_q = store.watchlist()[0]
     assert wl_q["status"] == "queued" and wl_q["task_id"]

@@ -103,10 +103,10 @@ def test_uncertain_task_requires_explicit_confirmation_to_retry(tmp_path):
 
 def test_library_browses_existing_files_within_configured_root(tmp_path, monkeypatch):
     c, _ = app(tmp_path)
-    root = "/115/Movies"
+    root = "/Media/Movies"
     conn = c.post(
         "/api/connections",
-        json={"name": "My 115", "kind": "cd2", "config": {"url": "http://localhost:19798", "root": root}},
+        json={"name": "Media", "kind": "cd2", "config": {"url": "http://localhost:19798", "root": root}},
     ).json()
     calls = []
 
@@ -128,9 +128,9 @@ def test_library_browses_existing_files_within_configured_root(tmp_path, monkeyp
     assert response.json()["items"][0]["name"] == "Example.mkv"
     assert calls == [root]
     assert (
-        c.get(url, params={"connection_id": conn["id"], "path": "/115/Movies/../Secrets"}).status_code == 400
+        c.get(url, params={"connection_id": conn["id"], "path": "/Media/Movies/../Secrets"}).status_code == 400
     )
-    assert c.get(url, params={"connection_id": conn["id"], "path": "/115/Movies-other"}).status_code == 400
+    assert c.get(url, params={"connection_id": conn["id"], "path": "/Media/Movies-other"}).status_code == 400
     assert calls == [root]
 
 
@@ -214,6 +214,6 @@ def test_share_only_import_and_removed_endpoints(tmp_path):
     assert client.post("/api/cue/mode", json={"mode": "magnet"}).status_code == 422
     assert client.post("/api/resources/old/resolve").status_code == 404
     assert client.get("/api/search?q=Film").json()["items"] == []
-    for url in ("magnet:?legacy", "https://example.org/s/abc", "https://pan.quark.cn/s/x/invalid"):
+    for url in ("magnet:?legacy", "https://example.org/s/abc", "https://pan.quark.cn/s/valid"):
         assert client.post("/api/import", json={"title": "Film", "share_url": url}).status_code == 400
     assert client.get("/api/tasks").json() == []

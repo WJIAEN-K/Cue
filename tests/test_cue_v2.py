@@ -254,7 +254,7 @@ def test_batch_cache_ttl_cleanup_and_preserve_imports(tmp_path):
     )
     batch = store.cache_resources(
         [
-            {"title": f"Film {i}", "name": f"Film.{i}.1080p", "share_url": f"https://pan.quark.cn/s/test{i}", "size": i}
+            {"title": f"Film {i}", "name": f"Film.{i}.1080p", "share_url": f"https://www.guangyapan.com/s/test{i}", "size": i}
             for i in range(50)
         ],
         "gw-1",
@@ -434,5 +434,3 @@ def test_diagnostics_masks_guangya_personal_account_name(tmp_path):
     raw = json.dumps(diag, ensure_ascii=False)
     assert "13800138000" not in raw
     assert diag["connections"][0]["name"] == "光鸭云盘"
-
-

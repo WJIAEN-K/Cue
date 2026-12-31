@@ -39,7 +39,7 @@ def test_gateway_search_share_allowlist():
                             "name": "Test.2024.1080p",
                             "year": 2024,
                             "resolution": 1080,
-                            "share_url": "https://pan.quark.cn/s/test",
+                            "share_url": "https://www.guangyapan.com/s/test",
                             "path": "private-path",
                             "raw_url": "https://private.invalid",
                         }
@@ -54,7 +54,7 @@ def test_gateway_search_share_allowlist():
     )
     result = src.search("Test")
     assert "path" not in result[0] and "raw_url" not in result[0]
-    assert result[0]["share_url"] == "https://pan.quark.cn/s/test"
+    assert result[0]["share_url"] == "https://www.guangyapan.com/s/test"
 
 
 @pytest.mark.parametrize("status", [401, 410, 429, 502])
@@ -126,7 +126,7 @@ def test_builtin_gateway_failover_and_fake_ip_proxy_fallback(monkeypatch):
                 transport=httpx.MockTransport(
                     lambda r: httpx.Response(
                         200,
-                        json={"items": [{"title": "Dune 2", "name": "Dune.2.2160p", "share_url": "https://pan.quark.cn/s/test"}]},
+                        json={"items": [{"title": "Dune 2", "name": "Dune.2.2160p", "share_url": "https://www.guangyapan.com/s/test"}]},
                     )
                 )
             ).stream(method, url, json=json, headers=headers)
@@ -153,7 +153,7 @@ def test_builtin_gateway_failover_and_fake_ip_proxy_fallback(monkeypatch):
                 transport=httpx.MockTransport(
                     lambda r: httpx.Response(
                         200,
-                        json={"items": [{"title": "Interstellar", "name": "Interstellar.2160p", "share_url": "https://pan.quark.cn/s/test"}]},
+                        json={"items": [{"title": "Interstellar", "name": "Interstellar.2160p", "share_url": "https://www.guangyapan.com/s/test"}]},
                     )
                 )
             ).stream(method, url, json=json, headers=headers)
@@ -174,13 +174,13 @@ def test_mixed_catalog_exposes_only_supported_shares():
         {"title": "Test", "magnet": "magnet:?legacy"},
         {"title": "Test", "ref": "legacy"},
         {"title": "Test", "share_url": "https://example.org/s/test"},
-        {"title": "Test", "url": "https://pan.quark.cn/s/test", "password": "xy"},
+        {"title": "Test", "url": "https://pan.quark.cn/s/other", "password": "xy"},
         {"title": "Test", "share_url": "https://guangyapan.com/s/a_b", "magnet": "legacy"},
     ]
     for source in (connectors.GatewaySource, connectors.JsonSource):
         transport = httpx.MockTransport(lambda req: httpx.Response(200, json={"items": items}))
         with httpx.Client(transport=transport) as http:
             found = source({"url": "https://gateway.example"}, http=http).search("Test")
-        assert [item["share_brand"] for item in found] == ["quark", "guangya"]
-        assert found[0]["share_url"] == "https://pan.quark.cn/s/test?pwd=xy"
+        assert [item["share_brand"] for item in found] == ["guangya"]
+        assert found[0]["share_url"] == "https://www.guangyapan.com/s/a_b"
         assert all("magnet" not in item and "password" not in item for item in found)

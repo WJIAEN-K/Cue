@@ -1,5 +1,4 @@
 import contextlib
-import contextvars
 import inspect
 import json
 import os
@@ -20,8 +19,9 @@ from .connectors import (
     rank_candidates,
     safe_poster_url,
 )
-from .core import TRANSFER_CANCEL, is_safe_user_error, parse_quark_share_url, transfer_checkpoint
+from .core import TRANSFER_CANCEL, is_safe_user_error, parse_guangya_share_url, transfer_checkpoint
 from .guangya import GuangyaAuthError, GuangyaDirect, ShareUnavailable
+from .media import MediaRoute, media_route
 
 DRIVE_KINDS = ("guangya", "cd2")
 SOURCE_KINDS = ("gateway", "json", "pansou")
@@ -137,7 +137,7 @@ class Engine:
                         break
                     for item in batch:
                         url = item.get("share_url")
-                        if not url or url in seen_urls:
+                        if not parse_guangya_share_url(url) or url in seen_urls:
                             continue
                         seen_urls.add(url)
                         merged_raw.append(item)
@@ -171,17 +171,26 @@ class Engine:
         results.extend(remote_items)
         return {"items": results, "errors": errors}
 
-    def tmdb_id_for(self, title, year, name=""):
-        """Strict TMDB id lookup with a persistent cache; None when no
-        API key is configured or no confident match exists."""
+    def _library_metadata(self, title, year, name=""):
+        route = media_route(title, name)
         api_key = (os.environ.get("TMDB_API_KEY") or self.store.get_secret_setting("tmdb_api_key", "")).strip()
         if not api_key or not title:
-            return None
-        haystack = f"{name} {title}"
-        is_tv = bool(
-            re.search(r"(?i)\bS\d{1,2}E\d{1,3}\b|全\s*\d+\s*集|第\s*\d+\s*季|Season\s*\d+", haystack)
-        )
-        media_type = "tv" if is_tv else "movie"
+            return route, None
+        if route.category == "TV" or route.season is not None:
+            return route, self._lookup_tmdb(api_key, title, year, "tv")
+        # Unmarked titles may be shows. Keep movie precedence for names shared by both types.
+        movie_id = self._lookup_tmdb(api_key, title, year, "movie")
+        if movie_id:
+            return route, movie_id
+        tv_id = self._lookup_tmdb(api_key, title, year, "tv")
+        if tv_id and route.category == "Movies":
+            route = MediaRoute("TV")
+        return route, tv_id
+
+    def tmdb_id_for(self, title, year, name=""):
+        return self._library_metadata(title, year, name)[1]
+
+    def _lookup_tmdb(self, api_key, title, year, media_type):
         cache_key = f"tmdb:{media_type}:{title}:{year or ''}"
         cached = self.store.get_setting(cache_key, "")
         if cached:
@@ -199,30 +208,34 @@ class Engine:
         key = (os.environ.get("CUE_AI_API_KEY") or self.store.get_secret_setting("ai_api_key", "")).strip()
         return base, key, model
 
-    def pick_candidates(self, title, year, pool, context=""):
-        """AI may promote a compliant source within the preferred drive only."""
+    def _rank_shares(self, title, year, pool, *, allow_single_episode, context=""):
         shares = [item for item in pool if item.get("format") == "share" and item.get("share_url")]
-        ranked = rank_candidates(title, year, shares, allow_single_episode=False)
+        ranked = rank_candidates(title, year, shares, allow_single_episode=allow_single_episode)
         if not ranked:
-            return []
+            return [], "none"
         base, key, model = self.ai_config()
         if base and model:
             from .ai_pick import ai_pick
 
-            preferred = [r for r in ranked if r.get("share_brand") == ranked[0].get("share_brand")]
             ctx = context or f"目标作品：《{title}》({year or '年份未知'})"
-            picked = ai_pick(base, key, model, ctx, preferred)
-            if picked in preferred:
+            picked = ai_pick(base, key, model, ctx, ranked)
+            if picked in ranked:
                 ranked.remove(picked)
                 ranked.insert(0, picked)
+                return ranked, "ai"
+        return ranked, "rules"
+
+    def pick_candidates(self, title, year, pool, context=""):
+        ranked, _ = self._rank_shares(title, year, pool, allow_single_episode=False, context=context)
         return ranked
 
     def pick_candidate(self, title, year, pool, context=""):
         ranked = self.pick_candidates(title, year, pool, context)
         return ranked[0] if ranked else None
 
-    def local_relay_enabled(self):
-        return self.store.get_setting("local_relay_enabled", "0") == "1"
+    def recommend(self, query, items):
+        ranked, method = self._rank_shares(query, None, items, allow_single_episode=True)
+        return (ranked[0] if ranked else None), method
 
     # -- missing-episode patrol -------------------------------------------
     def patrol(self, force: bool = False) -> dict:
@@ -271,9 +284,7 @@ class Engine:
         for show in shows:
             if self.stop_event.is_set():
                 break
-            tmdb_id = show["tmdb_id"] or self.tmdb_id_for(
-                show["title"], show["year"], f"{show['title']} Season 1"
-            )
+            tmdb_id = show["tmdb_id"] or self._lookup_tmdb(api_key, show["title"], show["year"], "tv")
             if not tmdb_id:
                 continue
             detail = tmdb.tv_detail(tmdb_id)
@@ -324,6 +335,8 @@ class Engine:
         c = self.store.connection(downloader_id, private=True)
         if not item or item.get("format") != "share" or not c or c["kind"] != "guangya" or not c["enabled"]:
             raise ValueError("请选择有效的分享链接和已启用的光鸭云盘连接")
+        route, tmdb_id = self._library_metadata(item["title"], item.get("year"), item.get("name", ""))
+
         return self.store.enqueue_share(
             item["title"],
             item["share_url"],
@@ -332,8 +345,9 @@ class Engine:
             c["config"].get("root", "/Mediary Scout"),
             year=item.get("year"),
             name=item.get("name", ""),
-            tmdb_id=self.tmdb_id_for(item["title"], item.get("year"), item.get("name", "")),
-            alternatives=[entry["share_url"] for entry in alternatives],
+            tmdb_id=tmdb_id,
+            route=route,
+            alternatives=[entry["share_url"] for entry in alternatives if parse_guangya_share_url(entry.get("share_url"))],
         )
 
     def cancel_task(self, tid):
@@ -367,245 +381,25 @@ class Engine:
             with self.lock:
                 self._transfers.pop(tid, None)
 
-    def quark_client(self):
-        cookie = (os.environ.get("QUARK_COOKIE") or self.store.get_secret_setting("quark_cookie", "")).strip()
-        if not cookie:
-            raise ValueError("夸克源转存需要先绑定夸克账号（高级设置扫码或粘贴 cookie）")
-        from .quark import QuarkClient
-
-        return QuarkClient(
-            cookie,
-            on_cookie_update=lambda c: self.store.set_secret_setting("quark_cookie", c),
-        )
-
     def _submit_sources(self, task, remote):
-        """Only move to a different release before any file has been committed."""
+        """Try the next share only if the previous one failed before submission."""
         tid = task["id"]
         urls = self.store.task_sources(task)
-        fallback = None
-        reason = "没有可用的分享链接"
-        with contextlib.ExitStack() as stack:
-            quark = None
-            for index, url in enumerate(urls, 1):
-                transfer_checkpoint()
-                if not self.store.select_task_source(tid, url):
-                    continue
-                parsed = parse_quark_share_url(url)
-                prefix = f"片源 {index}/{len(urls)} · " if len(urls) > 1 else ""
-                if not parsed:
-                    self._update_active_task(tid, message=prefix + "正在光鸭直接转存")
-                    try:
-                        remote.submit_share(url, task["folder"])
-                    except ShareUnavailable as exc:
-                        reason = str(exc)
-                        continue
-                    return "光鸭直接转存"
-
-                if quark is None:
-                    quark = self.quark_client()
-                    stack.callback(quark.http.close)
-                pwd_id, passcode = parsed
-                self._update_active_task(tid, message=prefix + "正在读取夸克分享信息")
-                try:
-                    stoken = quark.share_token(pwd_id, passcode)
-                    media = quark.share_media_files(pwd_id, stoken)
-                except ValueError as exc:
-                    if "cookie" in str(exc).lower():
-                        raise
-                    reason = "夸克分享不可用，请检查链接或提取码"
-                    continue
-                if not media:
-                    reason = "夸克分享里没有找到媒体文件"
-                    continue
-                # Try the largest video first. An early miss lets us switch releases
-                # without leaving subtitles or episodes from a different release behind.
-                media.sort(key=lambda item: int(item.get("size") or 0), reverse=True)
-                try:
-                    hashes = quark.share_md5s(pwd_id, stoken, media)
-                except ValueError as exc:
-                    if "cookie" in str(exc).lower():
-                        raise
-                    hashes = {}
-                self._update_active_task(tid, message=prefix + "正在尝试夸克 MD5 秒传")
-                missing = self._instant_files(remote, task, media, hashes, stop_on_first_miss=True)
-                if not missing:
-                    return "夸克 MD5 秒传"
-                if len(missing) < len(media):
-                    # At least one hit: do not mix versions. Relay only the missing files.
-                    if not self.local_relay_enabled():
-                        raise ValueError(
-                            f"秒传部分成功，{len(missing)}/{len(media)} 个文件未命中，本地中转已关闭"
-                        )
-                    self._relay_missing_files(quark, pwd_id, stoken, missing, task, remote)
-                    return "夸克秒传及本地中转"
-                if fallback is None:
-                    fallback = (url, pwd_id, stoken, media, hashes)
-                    reason = "光鸭秒传未命中" if hashes.get(media[0]["fid"]) else "未获取到有效的文件 MD5"
-
-            if fallback is None:
-                raise ValueError(reason)
-            if not self.local_relay_enabled():
-                raise ValueError(f"{reason}，本地中转已关闭，请更换片源")
-            url, pwd_id, stoken, media, hashes = fallback
+        reason = "没有可用的光鸭分享链接"
+        for index, url in enumerate(urls, 1):
+            transfer_checkpoint()
             if not self.store.select_task_source(tid, url):
-                transfer_checkpoint()
-                raise ValueError("该分享已有入库任务")
-            # Exhaust instant options for the rest of the chosen release before relaying.
-            missing = media[:1] + self._instant_files(remote, task, media[1:], hashes)
-            self._relay_missing_files(quark, pwd_id, stoken, missing, task, remote)
-            return "夸克本地中转"
-
-    @staticmethod
-    def _instant_files(remote, task, media, hashes, *, stop_on_first_miss=False):
-        missing = []
-        for index, item in enumerate(media):
-            transfer_checkpoint()
-            digest = hashes.get(item["fid"])
-            if digest and remote.try_instant_upload(
-                task["folder"], item["file_name"], int(item["size"]), digest
-            ):
                 continue
-            if index == 0 and stop_on_first_miss:
-                return media
-            missing.append(item)
-        return missing
-
-    def _relay_missing_files(self, quark, pwd_id, stoken, media, task, remote):
-        transfer_checkpoint()
-        if not self.local_relay_enabled():
-            raise ValueError("本地中转已关闭")
-        self._update_active_task(task["id"], message="秒传未命中，正在准备本地中转")
-        staging = quark.ensure_folder("Cue中转")
-        before = {i["fid"] for i in quark.list_own(staging)}
-        task_id = quark.save_share(pwd_id, stoken, media, to_pdir_fid=staging)
-        if not quark.poll_task(task_id):
-            raise ValueError("夸克转存超时，请稍后重试")
-        names = {item.get("file_name") for item in media}
-        saved = [
-            item for item in quark.list_own(staging)
-            if not item.get("dir") and item.get("file_name") in names and item["fid"] not in before
-        ]
-        if len(saved) != len(media):
-            raise ValueError("夸克中转文件数量不符，请核对中转目录")
-        try:
-            for item in saved:
-                transfer_checkpoint()
-                if not self.local_relay_enabled():
-                    raise ValueError("本地中转已关闭")
-                link = quark.download_url(item["fid"])
-                self._relay_to_guangya(quark, link, item, task, remote)
-        finally:
-            # Cleanup may run after cancellation. Never delete pre-existing files by name.
-            token = TRANSFER_CANCEL.set(None)
-            try:
-                with contextlib.suppress(Exception):
-                    quark.delete_files([i["fid"] for i in saved])
-            finally:
-                TRANSFER_CANCEL.reset(token)
-
-    def _relay_to_guangya(self, quark, link, item, task, remote):
-        """Download a Quark CDN file (headers required; Guangya's offline
-        fetcher cannot send them and gets refused — live-verified
-        2026-12-30) and upload it into the Guangya library folder."""
-        import os
-        import tempfile
-
-        name = item.get("file_name") or link["file_name"] or "relay.bin"
-        fd, tmp = tempfile.mkstemp(prefix="cue-relay-", suffix=os.path.splitext(name)[1])
-        os.close(fd)
-        try:
-            transfer_checkpoint()
-            if not self._update_active_task(task["id"], message="正在从夸克下载到本机"):
+            prefix = f"片源 {index}/{len(urls)} · " if len(urls) > 1 else ""
+            if not self._update_active_task(tid, message=prefix + "正在转存到光鸭"):
                 raise CancelledError()
-            self._parallel_download(quark, link, tmp)
-            transfer_checkpoint()
-            if not self._update_active_task(task["id"], message="夸克文件已下载，正在上传光鸭"):
-                raise CancelledError()
-            transfer_checkpoint()
-            remote.upload_file(tmp, task["folder"], name=name)
-        finally:
             try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-
-    @staticmethod
-    def _parallel_download(quark, link, tmp, connections: int = 4):
-        """Range-parallel download; Quark CDN is slow per connection."""
-        import httpx
-
-        size = int(link.get("size") or 0)
-        headers = link["headers"]
-        transfer_checkpoint()
-        if size <= 0:
-            with quark.http.stream(
-                "GET", link["url"], headers=headers,
-                timeout=httpx.Timeout(15.0), follow_redirects=True,
-            ) as r:
-                if r.status_code >= 300:
-                    raise ValueError(f"夸克直链下载失败（HTTP {r.status_code}）")
-                with open(tmp, "wb") as fh:
-                    for chunk in r.iter_bytes():
-                        transfer_checkpoint()
-                        fh.write(chunk)
+                remote.submit_share(url, task["folder"])
+            except ShareUnavailable as exc:
+                reason = str(exc)
+                continue
             return
-        with open(tmp, "wb") as fh:
-            fh.truncate(size)
-        seg = (size + connections - 1) // connections
-        errors: list = []
-
-        def worker(i):
-            start = i * seg
-            end = min(size - 1, start + seg - 1)
-            for attempt in range(4):
-                try:
-                    transfer_checkpoint()
-                    _download_segment(start, end)
-                    return
-                except CancelledError:
-                    return
-                except Exception as exc:
-                    if attempt == 3:
-                        errors.append(exc)
-                    else:
-                        try:
-                            transfer_checkpoint(2 * (attempt + 1))
-                        except CancelledError:
-                            return
-
-        def _download_segment(start, end):
-            client = httpx.Client(
-                proxy=os.environ.get("QUARK_HTTP_PROXY") or None,
-                trust_env=False, timeout=httpx.Timeout(15.0),
-            )
-            with client:
-                with client.stream(
-                    "GET", link["url"],
-                    headers={**headers, "Range": f"bytes={start}-{end}"},
-                    follow_redirects=True,
-                ) as r:
-                    if r.status_code not in (200, 206):
-                        raise ValueError(f"夸克直链下载失败（HTTP {r.status_code}）")
-                    with open(tmp, "r+b") as fh:
-                        fh.seek(start)
-                        for chunk in r.iter_bytes():
-                            transfer_checkpoint()
-                            fh.write(chunk)
-
-        threads = [
-            threading.Thread(target=contextvars.copy_context().run, args=(worker, i))
-            for i in range(connections) if i * seg < size
-        ]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        transfer_checkpoint()
-        if errors:
-            err = errors[0]
-            if is_safe_user_error(err):
-                raise err
-            raise ValueError("夸克直链下载失败，请检查网络或稍后重试") from None
+        raise ValueError(reason)
 
     def tick(self):
         with self._tick_lock:
@@ -638,8 +432,8 @@ class Engine:
             remote.prepare(task["folder"])
             transfer_checkpoint()
             prepared = True
-            route = self._submit_sources(task, remote)
-            self._update_active_task(tid, status="submitted", message=f"{route}，等待验证媒体文件")
+            self._submit_sources(task, remote)
+            self._update_active_task(tid, status="submitted", message="已提交光鸭转存，等待验证媒体文件")
         except CancelledError:
             raise
         except Exception as exc:
@@ -651,12 +445,9 @@ class Engine:
             elif not prepared:
                 self._update_active_task(tid, status="failed", message="准备光鸭云盘目录失败，请检查扫码登录态与目录权限")
             else:
-                current = self.store.task(tid)
-                is_quark = current and parse_quark_share_url(current["share_url"])
                 self._update_active_task(
                     tid, status="needs_review",
-                    message=("夸克转存结果未确认，请先核对光鸭目录，再决定是否重试" if is_quark
-                             else "提交超时结果待核对，将自动核查远端；不会自动重复提交"),
+                    message="提交超时结果待核对，将自动核查远端；不会自动重复提交",
                 )
         finally:
             if remote and hasattr(remote, "close"):
@@ -674,9 +465,6 @@ class Engine:
             for task in self.store.tasks():
                 if task["status"] not in ("submitted", "downloading", "downloaded", "needs_review"):
                     self._verify_retries.pop(task["id"], None)
-                    continue
-                # A populated season folder cannot confirm an interrupted per-file upload.
-                if task["status"] == "needs_review" and parse_quark_share_url(task["share_url"]):
                     continue
                 try:
                     with self._transfer_scope(task):
@@ -707,10 +495,7 @@ class Engine:
                                             files = renamed
                                     except Exception:
                                         pass  # naming is cosmetic; never fail a completed task
-                                route = task["message"].removesuffix("，等待验证媒体文件")
-                                if route not in ("光鸭直接转存", "夸克 MD5 秒传", "夸克秒传及本地中转", "夸克本地中转"):
-                                    route = "网盘转存"
-                                done_msg = f"{route}完成，媒体文件已验证"
+                                done_msg = "光鸭转存完成，媒体文件已验证"
                                 if self._update_active_task(
                                     task["id"],
                                     status="completed",

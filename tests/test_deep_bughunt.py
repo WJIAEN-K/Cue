@@ -384,8 +384,7 @@ def test_shortcut_numeric_titles_no_blind_fallback_binary_guard_and_async_nonblo
     )
     client = TestClient(app)
 
-    # 1) Numeric movie 《1917》 matches cleanly even with extra JSON fields and mode=115 unbound
-    store.set_setting("mode", "115")
+    # Numeric movie titles still match when extra JSON fields are supplied.
     r_1917 = client.post(
         "/api/cue/shortcut",
         json={"text": "19:42\n《1917》\n豆瓣评分 8.5", "extra_shortcut_field": "ignored"},
@@ -566,8 +565,8 @@ def test_cd2_recursive_prepare(tmp_path):
     server.start()
     try:
         cd = CD2({"url": f"http://127.0.0.1:{port}", "token": "t"})
-        cd.prepare("/115/Cue影音/4K电影/")
-        assert created == [("/", "115"), ("/115", "Cue影音"), ("/115/Cue影音", "4K电影")]
+        cd.prepare("/Media/Cue影音/4K电影/")
+        assert created == [("/", "Media"), ("/Media", "Cue影音"), ("/Media/Cue影音", "4K电影")]
         cd.close()
     finally:
         server.stop(0).wait()

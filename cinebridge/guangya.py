@@ -1,4 +1,4 @@
-"""GuangYaPan QR login, folder browsing, share transfer and upload.
+"""GuangYaPan QR login, folder browsing, and direct share transfer.
 
 Protocol notes (public web-client API, no official SDK):
 - Account service: https://account.guangyapan.com
@@ -14,12 +14,10 @@ so the caller can persist them.
 
 from __future__ import annotations
 
-import contextlib
 import posixpath
 import re
 import secrets
 import time
-from concurrent.futures import CancelledError
 
 import httpx
 
@@ -521,191 +519,6 @@ class GuangyaDirect:
 
     def prepare(self, folder: str) -> str:
         return self._resolve_id(normalize_cloud_path(folder, default="/"), create=True)
-
-    # -- upload (relay) -----------------------------------------------------
-    def _post_api_raw(self, path: str, body: dict) -> dict:
-        transfer_checkpoint()
-        self._ensure_token()
-        transfer_checkpoint()
-        r = self.http.post(
-            API_BASE + path,
-            json=body,
-            headers={
-                "Authorization": "Bearer " + self.access_token,
-                "Content-Type": "application/json",
-                "Did": self.device_id,
-                "Dt": "4",
-            },
-        )
-        if r.status_code in (401, 403):
-            raise GuangyaAuthError("光鸭云盘登录已失效或权限不足，请重新扫码绑定")
-        r.raise_for_status()
-        return _json_obj(r, "光鸭云盘请求")
-
-    def _start_upload(self, folder: str, name: str, size: int, md5: str) -> dict | None:
-        """This call can create the file. Only a verified hit returns None."""
-        parent_id = self.prepare(folder)
-        obj = self._post_api_raw(
-            "/nd.bizuserres.s/v1/get_res_center_token",
-            {"capacity": 2, "name": name, "parentId": parent_id, "res": {"fileSize": size, "md5": md5}},
-        )
-        data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
-        task_id = str(data.get("taskId") or "").strip()
-        code = str(obj["code"]).strip() if obj.get("code") is not None else ""
-        msg = str(obj.get("msg") or "").strip().lower()
-        if code in ("401", "403") or "登录" in msg or "unauthorized" in msg:
-            raise GuangyaAuthError("光鸭云盘登录已失效或权限不足，请重新扫码绑定")
-        if code not in ("", "0", "156"):
-            # Keep server text and temporary credentials out of task messages.
-            suffix = f"（错误码 {code}）" if re.fullmatch(r"-?[0-9]{1,8}", code) else ""
-            raise ValueError(f"光鸭上传请求未获确认{suffix}，请检查空间和网盘任务")
-        if code == "156" or msg in ("秒传成功", "上传已完成", "upload completed", "already uploaded"):
-            if not task_id:
-                raise ValueError("光鸭秒传未返回任务 ID，请核对网盘文件")
-            self._wait_upload_task(task_id)
-            return None
-        # Some successful reservations omit code. Never discard an ambiguous task.
-        if not task_id or (not code and not (data.get("bucketName") and data.get("objectPath"))):
-            raise ValueError("光鸭上传请求未获确认，缺少任务 ID 或上传信息，请核对网盘任务")
-        return data
-
-    def try_instant_upload(self, folder: str, name: str, size: int, md5: str) -> bool:
-        """Try a metadata-only upload without opening a local file or sending any bytes to OSS."""
-        if size <= 0 or not re.fullmatch("[0-9a-fA-F]{32}", md5) or md5 == "0" * 32:
-            return False
-        data = self._start_upload(folder, name, size, md5.lower())
-        if data is None:
-            return True
-        # A miss creates an empty upload task. Release only the reservation we just made.
-        with contextlib.suppress(ValueError, httpx.HTTPError):
-            self._post_api_raw("/nd.bizuserres.s/v1/file/delete_upload_task", {"taskIds": [data["taskId"]]})
-        return False
-
-    def upload_file(self, local_path: str, folder: str, name: str = "", progress=None) -> None:
-        """Upload a local file into ``folder`` (MD5 instant-upload first,
-        else Aliyun OSS multipart with the STS token Guangya issues).
-        Protocol per OpenList's guangyapan driver (AGPL; API facts only)."""
-        import base64
-        import hashlib
-        import hmac
-        import os
-        from email.utils import formatdate
-        from urllib.parse import quote as urlquote
-
-        name = name or os.path.basename(local_path)
-        size = os.path.getsize(local_path)
-        md5 = hashlib.md5()
-        with open(local_path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                transfer_checkpoint()
-                md5.update(chunk)
-        data = self._start_upload(folder, name, size, md5.hexdigest())
-        if data is None:
-            return
-        task_id = data["taskId"]
-        creds = data.get("creds") or {}
-        ak = data.get("accessKeyID") or creds.get("accessKeyID") or ""
-        sk = data.get("secretAccessKey") or creds.get("secretAccessKey") or ""
-        sts = data.get("sessionToken") or creds.get("sessionToken") or ""
-        bucket = data.get("bucketName") or ""
-        endpoint = (data.get("endPoint") or data.get("fullEndPoint") or "").strip()
-        object_path = data.get("objectPath") or ""
-        if not (ak and sk and bucket and endpoint and object_path):
-            raise ValueError("光鸭上传令牌不完整")
-        if not endpoint.startswith("http"):
-            host = endpoint
-            endpoint = "https://" + (host if host.startswith(bucket + ".") else f"{bucket}.{host}")
-        base = endpoint.rstrip("/") + "/" + urlquote(object_path, safe="/")
-
-        def oss_request(method, url, body=b"", content_type=""):
-            if method != "DELETE":
-                transfer_checkpoint()
-            date = formatdate(usegmt=True)
-            headers = {"Date": date, "x-oss-security-token": sts}
-            if content_type:
-                headers["Content-Type"] = content_type
-            canon_headers = "".join(
-                f"{k.lower()}:{v}\n" for k, v in sorted(headers.items()) if k.lower().startswith("x-oss-")
-            )
-            from urllib.parse import parse_qsl, urlsplit
-
-            split = urlsplit(url)
-            sub = "&".join(
-                f"{k}={v}" if v else k
-                for k, v in sorted(parse_qsl(split.query))
-                if k in ("uploads", "uploadId", "partNumber")
-            )
-            resource = f"/{bucket}/{object_path}" + (f"?{sub}" if sub else "")
-            string_to_sign = f"{method}\n\n{content_type}\n{date}\n{canon_headers}{resource}"
-            sig = base64.b64encode(
-                hmac.new(sk.encode(), string_to_sign.encode(), hashlib.sha1).digest()
-            ).decode()
-            headers["Authorization"] = f"OSS {ak}:{sig}"
-            r = httpx.request(method, url, content=body, headers=headers, timeout=15.0, trust_env=False)
-            if r.status_code >= 300:
-                raise ValueError(f"光鸭 OSS 上传失败（HTTP {r.status_code}）：{r.text[:200]}")
-            return r
-
-        if size == 0:
-            oss_request("PUT", base)
-        else:
-            part_size = 2 * 1024 * 1024 if size <= 16 * 1024**3 else 4 * 1024 * 1024
-            init = oss_request("POST", base + "?uploads")
-            m = re.search(r"<UploadId>([^<]+)</UploadId>", init.text)
-            if not m:
-                raise ValueError("光鸭 OSS 分片初始化失败")
-            upload_id = m.group(1)
-            upload_url = f"{base}?uploadId={urlquote(upload_id, safe='')}"
-            try:
-                parts = []
-                done = 0
-                with open(local_path, "rb") as fh:
-                    part_no = 1
-                    while True:
-                        transfer_checkpoint()
-                        chunk = fh.read(part_size)
-                        if not chunk:
-                            break
-                        r = oss_request(
-                            "PUT",
-                            f"{base}?partNumber={part_no}&uploadId={urlquote(upload_id, safe='')}",
-                            body=chunk,
-                        )
-                        etag = r.headers.get("etag", "").strip()
-                        parts.append((part_no, etag))
-                        done += len(chunk)
-                        if progress:
-                            progress(done, size)
-                        part_no += 1
-                complete = "<CompleteMultipartUpload>" + "".join(
-                    f"<Part><PartNumber>{n}</PartNumber><ETag>{e}</ETag></Part>" for n, e in parts
-                ) + "</CompleteMultipartUpload>"
-                oss_request(
-                    "POST", upload_url,
-                    body=complete.encode(), content_type="application/xml",
-                )
-            except CancelledError:
-                # Abort only this unfinished multipart upload, never a completed object.
-                with contextlib.suppress(Exception):
-                    oss_request("DELETE", upload_url)
-                raise
-        if task_id:
-            self._wait_upload_task(task_id)
-
-    def _wait_upload_task(self, task_id: str, attempts: int = 300):
-        if not task_id:
-            return
-        for _ in range(attempts):
-            obj = self._post_api_raw(
-                "/nd.bizuserres.s/v1/file/get_info_by_task_id", {"taskId": task_id}
-            )
-            if (obj.get("data") or {}).get("fileId"):
-                return
-            code = str(obj["code"]) if obj.get("code") is not None else ""
-            if code not in ("145", "146", "147", "155", "163", "0", ""):
-                raise ValueError("光鸭上传任务失败，请核对网盘任务")
-            transfer_checkpoint(1.0)
-        raise ValueError("光鸭上传任务超时")
 
     def submit_share(self, share_url: str, folder: str, password: str = "") -> None:
         """Save a GuangYaPan share into ``folder``.

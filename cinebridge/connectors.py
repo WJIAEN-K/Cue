@@ -17,8 +17,10 @@ from bs4 import BeautifulSoup
 
 from .core import (
     VIEWER_IP_CTX,
+    parse_guangya_share_url,
     share_fields,
 )
+from .media import extract_seasons, parse_cn_or_int
 
 
 class DoubanRateLimitError(ValueError):
@@ -539,7 +541,7 @@ class GatewaySource:
 
 class PanSouSource:
     """PanSou (fish2018/pansou) search source: aggregates Telegram-channel
-    cloud-drive shares. Keep only Guangya and Quark links.
+    cloud-drive shares. Keep only native Guangya shares.
 
     PanSou answers asynchronously: the first call returns cached results and
     plugin results land on later calls, so poll until the link count stops
@@ -747,63 +749,6 @@ def extract_douban_user_id(raw: str, http=None) -> str:
     raise ValueError("没识别出豆瓣 ID，直接粘贴豆瓣主页链接或数字 ID 就行")
 
 
-_CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
-
-
-def _parse_cn_or_int(token: str) -> int | None:
-    t = (token or "").strip()
-    if not t:
-        return None
-    if t.isdigit():
-        return int(t)
-    if t == "十":
-        return 10
-    if "十" in t:
-        parts = t.split("十", 1)
-        tens = _CN_DIGITS.get(parts[0], 1) if parts[0] else 1
-        ones = _CN_DIGITS.get(parts[1], 0) if parts[1] else 0
-        return tens * 10 + ones
-    if len(t) == 1 and t in _CN_DIGITS:
-        return _CN_DIGITS[t]
-    return None
-
-
-def _extract_seasons(text: str) -> set[int]:
-    s = unicodedata.normalize("NFKC", text or "")
-    seasons: set[int] = set()
-    for m in re.finditer(r"全\s*([一二两三四五六七八九十\d]{1,3})\s*季", s):
-        n = _parse_cn_or_int(m.group(1))
-        if n and 1 <= n <= 50:
-            seasons.update(range(1, n + 1))
-    for m in re.finditer(
-        r"第?\s*([一二两三四五六七八九十\d]{1,2})\s*[-~至到]\s*第?\s*([一二两三四五六七八九十\d]{1,2})\s*季",
-        s,
-    ):
-        a, b = _parse_cn_or_int(m.group(1)), _parse_cn_or_int(m.group(2))
-        if a and b and 1 <= a <= b <= 50:
-            seasons.update(range(a, b + 1))
-    for m in re.finditer(r"第\s*([一二两三四五六七八九十\d]{1,3})\s*季", s):
-        n = _parse_cn_or_int(m.group(1))
-        if n and 1 <= n <= 50:
-            seasons.add(n)
-    for m in re.finditer(r"(?i)(?<![A-Za-z0-9])S(\d{1,2})\s*[-~]\s*S?(\d{1,2})(?![A-Za-z0-9])", s):
-        a, b = int(m.group(1)), int(m.group(2))
-        if 1 <= a <= b <= 50:
-            seasons.update(range(a, b + 1))
-    for m in re.finditer(
-        r"(?i)(?:^|[\s._\-\[\]【】()]|(?<=[\u4e00-\u9fff]))S(\d{1,2})(?:E\d{1,3}|(?![A-Za-z0-9]))",
-        s,
-    ):
-        n = int(m.group(1))
-        if 1 <= n <= 50:
-            seasons.add(n)
-    for m in re.finditer(r"(?i)(?:(?<![A-Za-z0-9])|(?<=[\u4e00-\u9fff]))Season\s*(\d{1,2})(?![A-Za-z0-9])", s):
-        n = int(m.group(1))
-        if 1 <= n <= 50:
-            seasons.add(n)
-    return seasons
-
-
 def _strip_season_words(text: str) -> str:
     s = re.sub(r"全\s*[一二两三四五六七八九十\d]{1,4}\s*[季集话期]", " ", text or "")
     s = re.sub(r"(?:更新?至|更至)\s*\d{1,4}\s*[集话期]", " ", s)
@@ -889,7 +834,7 @@ def _zh_contains_equivalent_number(zh_text: str, num_token: str) -> bool:
         return True
     num_val = int(digits)
     for m in re.finditer(r"[零一二两三四五六七八九十]{1,3}", zh_text):
-        if _parse_cn_or_int(m.group(0)) == num_val:
+        if parse_cn_or_int(m.group(0)) == num_val:
             return True
     return False
 
@@ -990,8 +935,8 @@ def _candidate_matches(title: str, year: int | None, r: dict) -> bool:
         return False
 
     full_cand_text = f"{r.get('title', '')} {r.get('name', '')}"
-    t_seasons = _extract_seasons(title)
-    c_seasons = _extract_seasons(full_cand_text)
+    t_seasons = extract_seasons(title)
+    c_seasons = extract_seasons(full_cand_text)
 
     if t_seasons:
         if c_seasons and not (t_seasons & c_seasons):
@@ -1045,11 +990,15 @@ def choose_candidate(title, year, candidates, allow_single_episode: bool = True)
 
 
 def rank_candidates(title, year, candidates, allow_single_episode: bool = True):
-    """Rank direct shares first. Chinese subtitles are mandatory, Dolby
+    """Rank eligible Guangya shares. Chinese subtitles are mandatory, Dolby
     Vision is excluded, and quality tiers run 4K HDR 10bit > 4K HDR >
     4K > 1080p > lower."""
     eligible = []
     for r in candidates:
+        if r.get("share_brand") not in (None, "guangya"):
+            continue
+        if "share_url" in r and not parse_guangya_share_url(r["share_url"]):
+            continue
         name = f"{r.get('name', '')} {r.get('title', '')}"
         if not _candidate_matches(title, year, r):
             continue
@@ -1077,8 +1026,7 @@ def rank_candidates(title, year, candidates, allow_single_episode: bool = True):
         sz = _extract_size_bytes(r)
         # 单文件 4K 倾向合理高码率体积（4GB~65GB 优先于超大或未知 0 字节）
         reasonable_size = 1 if (4 * 1024**3 <= sz <= 65 * 1024**3) else (0 if sz > 0 else -1)
-        source_rank = int(r.get("share_brand") == "guangya")
-        return (source_rank, not_raw_disc, not_single_ep, tier, exact_year, reasonable_size, sz)
+        return (not_raw_disc, not_single_ep, tier, exact_year, reasonable_size, sz)
 
     return sorted(eligible, key=rank_key, reverse=True)
 

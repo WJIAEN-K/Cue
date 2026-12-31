@@ -33,7 +33,7 @@ def test_cd2_actual_grpc_wire_library_browsing():
     server.start()
     try:
         cd = CD2({"url": f"http://127.0.0.1:{port}", "token": "test-token"})
-        assert cd.media_files("/115/Movies")[0]["size"] == 123
+        assert cd.media_files("/Media/Movies")[0]["size"] == 123
         cd.close()
     finally:
         server.stop(0).wait()

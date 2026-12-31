@@ -8,7 +8,7 @@ import httpx
 from fastapi.testclient import TestClient
 
 from cinebridge.app import create_app
-from cinebridge.connectors import PanSouSource, choose_candidate
+from cinebridge.connectors import PanSouSource
 from cinebridge.guangya import GuangyaDirect
 
 SHARE_URL = "https://www.guangyapan.com/s/1947864096514232347_amtV6IXLP9l33m6z?pwd=ab12"
@@ -18,7 +18,7 @@ def _pansou_payload(results):
     return {"code": 0, "message": "success", "data": {"total": len(results), "results": results}}
 
 
-def test_pansou_search_filters_to_guangya_and_quark_share():
+def test_pansou_search_keeps_only_guangya():
     calls = {"n": 0}
 
     def handler(req: httpx.Request) -> httpx.Response:
@@ -31,7 +31,7 @@ def test_pansou_search_filters_to_guangya_and_quark_share():
             {"title": "恶缘 Karma 2025 全6集 2160p 中字", "channel": "tg1", "links": [
                 {"type": "guangya", "url": SHARE_URL, "password": "ab12"},
                 {"type": "quark", "url": "https://pan.quark.cn/s/xyz"},
-                {"type": "115", "url": "https://115.com/s/abc"},
+                {"type": "other", "url": "https://other.example/s/abc"},
             ]},
         ]))
 
@@ -40,9 +40,8 @@ def test_pansou_search_filters_to_guangya_and_quark_share():
     items = src.search("恶缘")
     assert calls["n"] >= 2  # polled until stable
     formats = sorted(i["format"] for i in items)
-    assert formats == ["share", "share"]
+    assert formats == ["share"]
     share = next(i for i in items if i.get("share_brand") == "guangya")
-    assert any(i.get("share_brand") == "quark" for i in items)
     assert share["share_url"] == SHARE_URL
     assert share["resolution"] == 2160
 
@@ -65,13 +64,6 @@ def test_pansou_zero_hits_and_error_shapes():
         raise AssertionError("should raise")
     except ValueError as exc:
         assert "PanSou" in str(exc)
-
-
-def test_choose_candidate_prefers_share_at_equal_quality():
-    base = {"title": "恶缘", "name": "恶缘 Karma 2025 2160p 中字", "year": 2025, "resolution": 2160}
-    relay = dict(base, format="share", share_brand="quark")
-    share = dict(base, format="share", share_brand="guangya", share_url=SHARE_URL)
-    assert choose_candidate("恶缘", 2025, [relay, share]) == share
 
 
 def test_guangya_submit_share_flow():
@@ -261,49 +253,3 @@ def test_tmdb_strict_matching_and_folder_suffix(tmp_path):
 
     assert Store.media_folder("/Mediary Scout", "第二个信号", 2026, "全8集", tmdb_id=222) == \
         "/Mediary Scout/TV/第二个信号 (2026) {tmdb-222}"
-
-
-def test_quark_share_kept():
-    from cinebridge.connectors import PanSouSource, choose_candidate
-    from cinebridge.core import parse_quark_share_url
-
-    assert parse_quark_share_url("https://pan.quark.cn/s/abc123?pwd=xy") == ("abc123", "xy")
-    assert parse_quark_share_url("https://evilpan.quark.cn/s/abc") is None
-    items = PanSouSource._items([{
-        "title": "夜校女生 2024 1080p 内封简繁",
-        "links": [
-            {"type": "quark", "url": "https://pan.quark.cn/s/abc123", "password": ""},
-        ],
-    }])
-    assert {i.get("share_brand") for i in items} == {"quark"}
-    best = choose_candidate("夜校女生", 2024, items)
-    assert best["share_brand"] == "quark"
-
-
-def test_quark_client_share_chain():
-    from cinebridge.quark import QuarkClient
-
-    def handler(req: httpx.Request) -> httpx.Response:
-        path = req.url.path
-        if path.endswith("/share/sharepage/token"):
-            return httpx.Response(200, json={"code": 0, "data": {"stoken": "st"}})
-        if path.endswith("/share/sharepage/detail"):
-            return httpx.Response(200, json={"code": 0, "data": {"list": [
-                {"fid": "f1", "file_name": "movie.mkv", "dir": False, "share_fid_token": "t1"},
-                {"fid": "f2", "file_name": "readme.txt", "dir": False, "share_fid_token": "t2"},
-            ], "metadata": {"_total": 2}}})
-        if path.endswith("/file/download"):
-            return httpx.Response(200, json={"code": 0, "data": [
-                {"download_url": "https://cdn.example/movie.mkv", "file_name": "movie.mkv", "size": 10}]},
-                headers={"set-cookie": "__puus=newval; Path=/"})
-        return httpx.Response(404, json={"code": 1, "message": "nope"})
-
-    http = httpx.Client(transport=httpx.MockTransport(handler))
-    seen = []
-    client = QuarkClient("__pus=abc; __puus=old", http=http, on_cookie_update=seen.append)
-    stoken = client.share_token("abc123")
-    media = client.share_media_files("abc123", stoken)
-    assert [m["file_name"] for m in media] == ["movie.mkv"]
-    link = client.download_url("f1")
-    assert link["url"].endswith("movie.mkv")
-    assert "__puus=newval" in client.cookie and seen  # rotation persisted

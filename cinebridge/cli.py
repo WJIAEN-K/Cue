@@ -28,7 +28,7 @@ def parser():
     search = sub.add_parser("search", help="搜索用户自己的资源源")
     search.add_argument("query")
     search.add_argument("--json", action="store_true")
-    imp = sub.add_parser("import", help="导入光鸭或夸克分享链接，不自动下载")
+    imp = sub.add_parser("import", help="导入光鸭分享链接，不自动下载")
     imp.add_argument("--title", required=True)
     imp.add_argument("--share-url", required=True)
     imp.add_argument("--year", type=int)

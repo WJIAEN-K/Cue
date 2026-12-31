@@ -400,8 +400,9 @@ class TmdbKeyBody(Model):
     api_key: str = Field(default="", max_length=200)
 
 
-class LocalRelayBody(Model):
-    enabled: bool = Field(strict=True)
+class Recommendation(Model):
+    query: str = Field(min_length=1, max_length=100)
+    ids: list[str] = Field(min_length=1, max_length=30)
 
 
 class AiConfigBody(Model):
@@ -950,6 +951,13 @@ def create_app(
             raise ValueError("请输入 1 至 100 字的关键词")
         return engine.search(q.strip())
 
+    @app.post("/api/search/recommend")
+    def recommend(body: Recommendation) -> dict:
+        _guard_demo()
+        items = [item for rid in dict.fromkeys(body.ids) if (item := store.resource(rid))]
+        picked, method = engine.recommend(body.query.strip(), items)
+        return {"id": picked["id"] if picked else None, "method": method}
+
     @app.post("/api/import")
     def import_resource(body: Import):
         _guard_demo()
@@ -1311,8 +1319,6 @@ def create_app(
             "lan_url": _compute_lan_url(request),
             "remote_password_enabled": store.has_remote_password(),
             "has_tmdb_key": bool(store.get_secret_setting("tmdb_api_key", "")),
-            "has_quark": bool(os.environ.get("QUARK_COOKIE") or store.get_secret_setting("quark_cookie", "")),
-            "local_relay_enabled": engine.local_relay_enabled(),
             "has_ai": bool(engine.ai_config()[0] and engine.ai_config()[2]),
             "ai_base_url": store.get_setting("ai_base_url", ""),
             "ai_model": store.get_setting("ai_model", ""),
@@ -1362,79 +1368,6 @@ def create_app(
 
         _threading.Thread(target=_run, daemon=True, name="cinebridge-patrol").start()
         return {"ok": True, "message": "巡检已启动"}
-
-    @app.post("/api/cue/local-relay")
-    def cue_local_relay(body: LocalRelayBody) -> dict[str, bool]:
-        _guard_demo()
-        with engine.lock:
-            store.set_setting("local_relay_enabled", "1" if body.enabled else "0")
-        return {"ok": True, "local_relay_enabled": body.enabled}
-
-    @app.post("/api/cue/quark-cookie")
-    def cue_quark_cookie(body: TmdbKeyBody):
-        _guard_demo()
-        cookie = body.api_key.strip()
-        if cookie and "__pus" not in cookie:
-            raise ValueError("cookie 里缺少 __pus 字段，请复制完整的 Cookie 请求头")
-        with engine.lock:
-            store.set_secret_setting("quark_cookie", cookie)
-        return {"ok": True, "has_quark": bool(cookie)}
-
-    quark_qr_sessions: dict = {}
-
-    @app.post("/api/quark/qr/start")
-    def api_quark_qr_start():
-        _guard_demo()
-        from .quark import QuarkQrLogin
-
-        try:
-            sess = QuarkQrLogin().start()
-        except Exception as exc:
-            raise HTTPException(502, f"无法连接夸克获取二维码：{exc}") from None
-        session_id = secrets.token_urlsafe(24)
-        quark_qr_sessions[session_id] = {**sess, "expires_at": time.time() + 180}
-        return {"session_id": session_id, "image_url": f"/api/quark/qr/image?session_id={session_id}", "expires_in": 180, "interval": 2}
-
-    @app.get("/api/quark/qr/image")
-    def api_quark_qr_image(session_id: str):
-        _guard_demo()
-        sess = quark_qr_sessions.get(session_id)
-        if not sess or sess["expires_at"] < time.time():
-            return JSONResponse({"detail": "二维码已过期，请刷新"}, status_code=404)
-        import io
-
-        import segno
-
-        buf = io.BytesIO()
-        segno.make(sess["qrcode_content"], error="m").save(buf, kind="png", scale=8, border=2)
-        return Response(content=buf.getvalue(), media_type="image/png", headers={"Cache-Control": "no-store"})
-
-    @app.post("/api/quark/qr/poll")
-    def api_quark_qr_poll(body: QrPollBody):
-        _guard_demo()
-        sess = quark_qr_sessions.get(body.session_id)
-        if not sess or sess["expires_at"] < time.time():
-            quark_qr_sessions.pop(body.session_id, None)
-            return {"state": "expired", "message": "二维码已过期，请点击刷新"}
-        from .quark import QuarkQrLogin
-
-        login = QuarkQrLogin()
-        try:
-            state, ticket = login.poll(sess["token"])
-        except Exception:
-            return {"state": "waiting", "message": "网络波动，正在重试…"}
-        if state != "confirmed":
-            if state == "expired":
-                quark_qr_sessions.pop(body.session_id, None)
-            return {"state": state}
-        quark_qr_sessions.pop(body.session_id, None)
-        try:
-            cookie = login.exchange_cookie(ticket)
-        except Exception as exc:
-            return {"state": "failed", "message": str(exc)}
-        with engine.lock:
-            store.set_secret_setting("quark_cookie", cookie)
-        return {"state": "confirmed", "message": "夸克已绑定"}
 
     @app.post("/api/cue/remote-access")
     def cue_remote_access(body: RemoteAccessBody, request: Request):

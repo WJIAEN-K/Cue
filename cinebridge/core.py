@@ -21,6 +21,8 @@ from urllib.parse import quote, unquote, urlsplit
 
 from cryptography.fernet import Fernet, InvalidToken
 
+from .media import MediaRoute, media_route
+
 # Scoped to one submission or verification pass. Download workers inherit the same signal.
 TRANSFER_CANCEL: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
     "cue_transfer_cancel", default=None
@@ -268,7 +270,9 @@ def parse_guangya_share_url(url: str) -> tuple[str, str] | None:
     The share id is the whole path segment after /s/ (splitting on "_" is
     rejected by the API); the extract code rides in ?pwd= / ?code=.
     """
-    no_fragment = (url or "").split("#")[0]
+    if not isinstance(url, str):
+        return None
+    no_fragment = url.split("#")[0]
     m = _GUANGYA_SHARE_RE.match(no_fragment)
     if not m:
         return None
@@ -278,39 +282,21 @@ def parse_guangya_share_url(url: str) -> tuple[str, str] | None:
     return m.group(1), unquote(code)
 
 
-_QUARK_SHARE_RE = re.compile(r"\s*(?:https?://)?pan\.quark\.cn/s/([0-9a-zA-Z]+)/?(?:[?#]([^#]*))?(?:#.*)?$")
-
-
-def parse_quark_share_url(url: str) -> tuple[str, str] | None:
-    """Parse a Quark share link into (pwd_id, passcode)."""
-    m = _QUARK_SHARE_RE.match(url or "")
-    if not m:
-        return None
-    query = m.group(2) or ""
-    params = dict(pair.split("=", 1) for pair in query.split("&") if "=" in pair)
-    code = params.get("pwd") or params.get("passcode") or ""
-    return m.group(1), unquote(code)
-
-
 def share_fields(url: str, password: str = "") -> dict:
     """Normalize supported shares once for search, copying and task deduplication."""
     if not isinstance(url, str) or len(url) > 4096:
-        raise ValueError("请填写光鸭或夸克分享链接")
+        raise ValueError("请填写有效的光鸭分享链接")
     url = url.strip()
     parsed = parse_guangya_share_url(url)
-    if parsed:
-        brand, base = "guangya", "https://www.guangyapan.com/s/"
-    else:
-        parsed = parse_quark_share_url(url)
-        if not parsed:
-            raise ValueError("请填写光鸭或夸克分享链接")
-        brand, base = "quark", "https://pan.quark.cn/s/"
+    if not parsed:
+        raise ValueError("请填写有效的光鸭分享链接")
+    base = "https://www.guangyapan.com/s/"
     share_id, code = parsed
     code = str(password or code).strip()
     canonical = base + share_id + ("?pwd=" + quote(code, safe="") if code else "")
     return {
         "format": "share",
-        "share_brand": brand,
+        "share_brand": "guangya",
         "share_url": canonical,
         "share_key": hashlib.sha1(canonical.encode()).hexdigest(),
     }
@@ -463,7 +449,10 @@ class Store:
                 columns = {r[1] for r in db.execute("PRAGMA table_info(watchlist)")}
                 if "cover" not in columns:
                     db.execute("ALTER TABLE watchlist ADD COLUMN cover TEXT NOT NULL DEFAULT ''")
-                # Keep old rows for local history, outside the active queue and API.
+                if "task_id" not in columns:
+                    db.execute("ALTER TABLE watchlist ADD COLUMN task_id TEXT")
+                if "last_search" not in columns:
+                    db.execute("ALTER TABLE watchlist ADD COLUMN last_search REAL NOT NULL DEFAULT 0")
                 task_columns = {r[1] for r in db.execute("PRAGMA table_info(tasks)")}
                 if "source_options" not in task_columns:
                     db.execute("ALTER TABLE tasks ADD COLUMN source_options TEXT NOT NULL DEFAULT ''")
@@ -476,7 +465,13 @@ class Store:
                             "UPDATE watchlist SET task_id=NULL, status='baseline' WHERE status='ready_magnet' "
                             "OR task_id IN (SELECT id FROM tasks WHERE status='archived')"
                         )
-                        db.commit()
+                # Retain historical rows without executing or exposing unsupported shares.
+                db.create_function("is_native_share", 1, lambda url: bool(parse_guangya_share_url(url)))
+                db.execute("UPDATE tasks SET status='archived' WHERE status!='archived' AND NOT is_native_share(share_url)")
+                db.execute(
+                    "UPDATE watchlist SET task_id=NULL, status='baseline' "
+                    "WHERE task_id IN (SELECT id FROM tasks WHERE status='archived')"
+                )
         except PermissionError as exc:
             raise PermissionError(perm_msg) from exc
         except sqlite3.OperationalError as exc:
@@ -753,31 +748,13 @@ class Store:
             db.execute("DELETE FROM connections WHERE id=?", (cid,))
 
     @staticmethod
-    def media_folder(root, title, year=None, name="", tmdb_id=None):
-        """Mediary Scout-compatible library layout:
-        <root>/{Movies|TV|Anime}/<Title> (<Year>)[/Season NN]
-        (no {tmdb-id} suffix — Cue has no TMDB mapping). The legacy
-        default root /Cue影音 maps to /Mediary Scout.
-        """
+    def media_folder(root, title, year=None, name="", tmdb_id=None, *, route: MediaRoute | None = None):
+        """Build the destination from the same classification used for TMDB lookup."""
         norm_root = normalize_cloud_path(root, default="/")
         if norm_root == "/Cue影音":
             norm_root = "/Mediary Scout"
         haystack = f"{name} {title}"
-        season = None
-        m = re.search(r"(?i)\bS(\d{1,2})E\d{1,3}\b", haystack) or re.search(
-            r"第\s*(\d{1,2})\s*季", haystack
-        )
-        if m:
-            season = int(m.group(1))
-        is_tv = season is not None or bool(
-            re.search(r"全\s*\d+\s*集|更新至\s*\d+\s*集|Season\s*\d+", haystack, re.I)
-        )
-        if re.search(r"动漫|番剧|アニメ", haystack):
-            category = "Anime"
-        elif is_tv:
-            category = "TV"
-        else:
-            category = "Movies"
+        category, season = route or media_route(title, name)
         clean = safe_folder(clean_folder_title(title))
         yr = None
         try:
@@ -799,7 +776,8 @@ class Store:
         return folder
 
     def enqueue_share(
-        self, title, share_url, password, downloader_id, root, year=None, name="", tmdb_id=None, alternatives=()
+        self, title, share_url, password, downloader_id, root, year=None, name="", tmdb_id=None, alternatives=(),
+        *, route: MediaRoute | None = None,
     ):
         fields = share_fields(share_url, password)
         canonical, h = fields["share_url"], fields["share_key"]
@@ -808,7 +786,7 @@ class Store:
         options = self.cipher.encrypt(json.dumps(urls).encode()).decode() if len(urls) > 1 else ""
         if not isinstance(root, str) or not root.startswith("/") or ".." in root.split("/") or "\\" in root:
             raise ValueError("目标目录须为绝对云盘路径")
-        folder = self.media_folder(root, title, year=year, name=name, tmdb_id=tmdb_id)
+        folder = self.media_folder(root, title, year=year, name=name, tmdb_id=tmdb_id, route=route)
         now = time.time()
         with self.write_db() as db:
             existing = db.execute(
@@ -838,7 +816,8 @@ class Store:
             row = db.execute("SELECT source_options FROM tasks WHERE id=?", (task["id"],)).fetchone()
         if not row or not row[0]:
             return [task["share_url"]]
-        return json.loads(self.cipher.decrypt(row[0].encode()))
+        urls = json.loads(self.cipher.decrypt(row[0].encode()))
+        return [url for url in urls if isinstance(url, str) and parse_guangya_share_url(url)]
 
     def select_task_source(self, tid, url):
         """Keep the task ID and watchlist link stable. Never claim another task's share."""
@@ -1059,6 +1038,7 @@ class Store:
         try:
             item = json.loads(row[0])
             if isinstance(item, dict) and item.get("format") == "share":
+                item.update(share_fields(item.get("share_url"), item.pop("share_password", "")))
                 return item
         except ValueError:
             pass
