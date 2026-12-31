@@ -1,0 +1,9 @@
+# Linux 本机部署。Cue 可沿用宿主机的 127.0.0.1 服务地址。
+services:
+  cinebridge:
+    network_mode: host
+    ports: !reset []
+    extra_hosts: !reset []
+    environment:
+      CUE_HEALTH_PORT: ${CUE_PORT:-${CINEBRIDGE_PORT:-8766}}
+    command: ["cinebridge", "serve", "--host", "127.0.0.1", "--port", "${CUE_PORT:-${CINEBRIDGE_PORT:-8766}}"]

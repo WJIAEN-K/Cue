@@ -142,6 +142,39 @@ docker run -d \
 
 > 海外网络也可将镜像地址替换为 `ghcr.io/mukicheung/cue:latest`。启动后浏览器访问 `http://你的设备局域网IP:8766`（本机访问 `http://127.0.0.1:8766`）。
 
+### 6. Linux 本机 Docker（从源码构建）
+
+在仓库目录运行以下命令。这个配置使用 Linux 的宿主机网络，Cue 监听本机 `127.0.0.1:8766`，可继续访问同一台机器上绑定到回环地址的 PanSou 和 AI 服务。数据保存在项目的 `cue_cinebridge-data` 具名卷中。
+
+```bash
+docker compose -p cue -f compose.yaml -f compose.local.yaml up -d --build --wait
+```
+
+浏览器打开 `http://127.0.0.1:8766`。可用 `CUE_PORT=8767` 指定其他端口，健康检查会使用同一端口。常规 Docker 和 NAS 部署使用上面的桥接网络配置。
+
+如果从本机 Python 迁移，先等任务结束并停止原 Cue。备份整个数据目录，SQLite 数据库和 `master.key` 一起导入，容器才能读取原来的光鸭和 AI 凭据。
+
+```bash
+umask 077
+cue_backup=$(mktemp "$HOME/cue-data.XXXXXX.tar")
+tar -C "$HOME/.local/share/cinebridge" \
+  --exclude='./serve.pid' --exclude='./worker.lock' --exclude='./organize.lock' \
+  -cf "$cue_backup" .
+docker compose -p cue -f compose.yaml -f compose.local.yaml build
+docker compose -p cue -f compose.yaml -f compose.local.yaml run --rm -T --no-deps \
+  --entrypoint sh cinebridge -ec 'test ! -e /data/cinebridge.db && test ! -e /data/master.key && tar -xf - -C /data' \
+  < "$cue_backup"
+docker compose -p cue -f compose.yaml -f compose.local.yaml up -d --no-build --wait
+```
+
+如果原服务用了自定义 `--data`，备份时替换成对应目录。请妥善保存备份，里面包含数据库及其解密密钥。停止或重建容器时保留具名卷。
+
+容器部署后，在容器内运行读取本地数据的 Cue 命令。下面以只读整理预演为例。
+
+```bash
+docker compose -p cue -f compose.yaml -f compose.local.yaml exec -T cinebridge cinebridge organize-series "第二个信号 두번째 시그널"
+```
+
 ---
 
 ## 核心界面与海报墙联动思路
